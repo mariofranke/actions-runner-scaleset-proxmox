@@ -73,6 +73,8 @@ var AllStates = []State{
 // scope by these dimensions, so empty values are filtered out of
 // per-bucket sums.
 type VM struct {
+	Instance      string // Per-clone identity, also stored in the Proxmox owner tags.
+	ClonePending  bool   // No deletion is safe while the remote outcome is unknown.
 	VMID          int
 	Node          string
 	Name          string

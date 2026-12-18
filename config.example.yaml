@@ -78,8 +78,9 @@ github:
   poll_interval: 15s                # how often to query GitHub
   assigned_grace: 5m                # destroy assigned VMs whose runner never picked up work
   # Require consecutive complete polls across this interval before
-  # reclaiming a running VM whose runner is missing or offline.
-  # running_offline_grace: 5m       # default 0s keeps upstream behavior
+  # reclaiming a running VM whose runner is missing, offline or idle.
+  # With this set, running_idle_grace is also a minimum running age.
+  # running_offline_grace: 5m       # default 0s disables the additional window
   running_idle_grace: 30s           # destroy running VMs whose runner went idle (missed JobCompleted)
   assigned_offline_grace: 2m        # destroy assigned VMs whose runner registered then went offline
 
@@ -276,6 +277,8 @@ pool:
   #   reserve_memory_mb: 4096
   #   # Optional per-node cap for all scale sets of ONE process, in MiB.
   #   # Set to 0 to disable. Requires evict_idle_for_demand: false.
+  #   # Use one manager with exclusive VMID ranges. Drain legacy runners
+  #   # before enabling this pilot. See docs/profiles-and-scaling.md.
   #   runner_memory_limit_mb: 45056
   #   reserve_memory_fraction: 0.1
   #   # Memory is gated hard because it cannot be overcommitted safely.

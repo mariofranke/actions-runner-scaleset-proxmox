@@ -59,8 +59,12 @@ type Config struct {
 	RunningIdleGrace time.Duration
 
 	// RunningOfflineGrace is measured from the first failed observation
-	// of a running job. It applies to both missing and offline runners.
+	// of a running job. Missing/offline and idle use independent windows.
+	// With the guard on, require the minimum job age for all three states.
 	RunningOfflineGrace time.Duration
+	// In the shared-budget pilot, untracked guests require manual review.
+	// An incomplete store is never sufficient authority to remove them.
+	ReportOnlyOrphans bool
 
 	// AssignedOfflineGrace is the minimum time for an `assigned` row
 	// whose runner is observed offline before destruction. Shorter than
@@ -154,6 +158,7 @@ type runningJob struct {
 	vmid            int
 	runnerID, jobID int64
 	since           time.Time
+	idle            bool // Never carry time across an idle / connectivity transition.
 }
 
 // New builds a Reconciler. The github.Client must already be authenticated
@@ -272,7 +277,7 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 	r.applyMatrix(ctx, rows, runners, truncated)
 	r.cleanupOrphanRunners(ctx, rows, runners, truncated)
 
-	if r.prov != nil {
+	if r.prov != nil && !truncated {
 		r.sweepProxmoxOrphans(ctx, rows)
 	}
 	return nil
@@ -313,9 +318,8 @@ func ListRunnersByPrefix(ctx context.Context, gh *github.Client, scope githubaut
 // runner's ABSENCE (the orphan sweep) must not act on a truncated view:
 // a runner living on an un-fetched page looks "gone" and would have its
 // orphan-grace tracking reset every tick, so it could evade the reaper
-// indefinitely. The Adopt/RunnerLister callers don't care — absence on a
-// truncated page just defers that runner's adoption to a later pass — so
-// the exported wrapper drops the flag.
+// indefinitely. NewRunnerLister rejects truncation during adoption.
+// Only the public best-effort wrapper drops the flag.
 func listRunnersByPrefix(ctx context.Context, gh *github.Client, scope githubauth.Scope, prefix string, log *slog.Logger) (out map[string]pool.RunnerInfo, truncated bool, err error) {
 	const maxListPages = 50
 	out = make(map[string]pool.RunnerInfo)
@@ -452,7 +456,11 @@ func isTransientListError(err error, resp *github.Response) bool {
 // independently via listOurRunners.
 func NewRunnerLister(gh *github.Client, scope githubauth.Scope, prefix string, log *slog.Logger) pool.RunnerLister {
 	return func(ctx context.Context) (map[string]pool.RunnerInfo, error) {
-		return ListRunnersByPrefix(ctx, gh, scope, prefix, log)
+		runners, partial, err := listRunnersByPrefix(ctx, gh, scope, prefix, log)
+		if partial {
+			return nil, fmt.Errorf("adopt: incomplete GitHub runner list")
+		}
+		return runners, err
 	}
 }
 
@@ -590,20 +598,26 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 		if !ok || action.op == opNoop {
 			continue
 		}
-		if grace := r.cfg.RunningOfflineGrace; grace > 0 && row.State == "running" && (ghLabel == "offline" || ghLabel == "missing") {
-			if truncated {
+		if truncated && action.op == opDestroy {
+			continue
+		}
+		if grace := r.cfg.RunningOfflineGrace; grace > 0 && row.State == "running" && action.op == opDestroy {
+			// Active or inconsistent registrations are not evidence that this job ended.
+			if gr.Busy || (present && row.RunnerID != 0 && gr.ID != row.RunnerID) {
 				continue
 			}
-			job := runningJob{vmid: row.VMID, runnerID: row.RunnerID, jobID: row.JobID, since: row.StateSince}
+			job := runningJob{vmid: row.VMID, runnerID: row.RunnerID, jobID: row.JobID, since: row.StateSince, idle: ghLabel == "idle"}
 			first, seen := previous[job]
 			if !seen {
 				first = now
 			}
 			r.runningGaps[job] = first
-			if !seen || now.Sub(first) < grace {
+			if !seen || now.Sub(first) < grace || age < r.cfg.RunningIdleGrace {
 				continue
 			}
-		} else if action.grace != nil && age < action.grace(r.cfg) {
+		}
+		// Start tracking immediately, then require BOTH independent conditions.
+		if action.grace != nil && age < action.grace(r.cfg) {
 			continue
 		}
 		switch action.op { //nolint:exhaustive // opNoop is short-circuited above
@@ -660,6 +674,10 @@ func (r *Reconciler) cleanupOrphanRunners(ctx context.Context, rows []pool.RowSn
 
 	now := r.now()
 	for name, gr := range runners {
+		if gr.Busy || truncated {
+			delete(r.orphanFirstSeen, name)
+			continue
+		}
 		if _, ok := known[name]; ok {
 			continue
 		}
@@ -671,6 +689,11 @@ func (r *Reconciler) cleanupOrphanRunners(ctx context.Context, rows []pool.RowSn
 		}
 		if now.Sub(firstSeen) < r.cfg.OrphanGrace {
 			// Still within grace; give the next tick a chance to match.
+			continue
+		}
+		if r.cfg.ReportOnlyOrphans {
+			r.log.Warn("reconcile: untracked GitHub runner held for inspection", "name", name, "runner_id", gr.ID)
+			r.orphanFirstSeen[name] = now
 			continue
 		}
 		r.log.Info("reconcile: orphan github runner; removing",
@@ -793,6 +816,11 @@ func (r *Reconciler) sweepProxmoxOrphans(ctx context.Context, rows []pool.RowSna
 			continue
 		}
 		if now.Sub(first) < r.cfg.OrphanGrace {
+			continue
+		}
+		if r.cfg.ReportOnlyOrphans {
+			r.log.Warn("reconcile: untracked VM held for inspection", "vmid", pv.VMID, "node", pv.Node)
+			r.orphanProxmoxFirstSeen[pv.VMID] = now
 			continue
 		}
 		r.log.Warn("reconcile: orphan proxmox vm; destroying",

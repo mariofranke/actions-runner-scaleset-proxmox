@@ -1630,12 +1630,7 @@ func TestAdopt_OfflineRunner_BecomesAssigned(t *testing.T) {
 	require.Equal(t, runnerID, row.RunnerID)
 }
 
-// TestAdopt_OneHungVMDoesNotBlockStartup: a per-VM PowerState that
-// hangs (one stuck Proxmox node) must not pin leader-plane Adopt for
-// the full HTTP client timeout. classifyAdoption wraps each call in
-// adoptPowerStateTimeoutPerVM and falls back to Hot on timeout —
-// keeping the gh.Reconciler's matrix able to reclassify on its next
-// tick.
+// A hung VM must return a bounded error so the supervisor can retry safely.
 func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
 	// Mutates the package-level adoptPowerStateTimeoutPerVM, which
 	// every other Adopt test in this file reads — keep this test
@@ -1656,28 +1651,16 @@ func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
 	mgr := newTestManager(t, st, fp, Config{})
 
 	start := time.Now()
-	require.NoError(t, mgr.Adopt(context.Background()))
+	require.ErrorIs(t, mgr.Adopt(context.Background()), context.DeadlineExceeded)
 	elapsed := time.Since(start)
 	require.Less(t, elapsed, 2*time.Second,
 		"Adopt took %s; one hung VM should be bounded by adoptPowerStateTimeoutPerVM", elapsed)
 
-	// Hung VM still got adopted, defaulting to Hot.
-	row, err := st.Get(10010)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State,
-		"power-state timeout must fall back to Hot, not skip the VM")
-	// Fast VM classified normally.
-	row, err = st.Get(10011)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
+	_, err := st.Get(10010)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
-// TestAdopt_PowerQueryFailure_DefaultsToHot: when Proxmox PowerState
-// fails for a single VM, adopt defaults to Hot rather than Warm — Hot
-// keeps the row visible to the gh.Reconciler's matrix, which will
-// promote to Running if a runner does turn out to be busy. Warm would
-// hide the row from the matrix entirely.
-func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
+func TestAdopt_PowerQueryFailure_Aborts(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1686,19 +1669,12 @@ func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
 	}
 	mgr := newTestManager(t, st, fp, Config{})
 
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	row, err := st.Get(10005)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
-	require.Equal(t, store.PoolKindHot, row.PoolKind)
+	require.ErrorContains(t, mgr.Adopt(context.Background()), "proxmox 500")
+	_, err := st.Get(10005)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
-// TestAdopt_GitHubListFailure_FallsBackToPowerOnly: a whole-pass GitHub
-// API failure must NOT abort adoption — every VM is still classified
-// from its power state, and the gh.Reconciler's next tick will
-// reclassify Hot rows whose runners turn out to be busy.
-func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
+func TestAdopt_GitHubListFailure_Aborts(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1713,20 +1689,14 @@ func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
 	}}
 	mgr := newTestManager(t, st, fp, cfg)
 
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	hot, err := st.Get(10006)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, hot.State)
-
-	warm, err := st.Get(10007)
-	require.NoError(t, err)
-	require.Equal(t, store.StateWarm, warm.State)
+	require.ErrorContains(t, mgr.Adopt(context.Background()), "github 503")
+	for _, id := range []int{10006, 10007} {
+		_, err := st.Get(id)
+		require.ErrorIs(t, err, store.ErrNotFound)
+	}
 }
 
-// TestAdopt_NilRunnerLister_OK: a nil lister is treated as "GitHub
-// unavailable" — same behavior as a lister returning an error. Allows
-// callers to skip GitHub wiring entirely.
+// Callers without GitHub integration can still omit the lister outside shared mode.
 func TestAdopt_NilRunnerLister_OK(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
@@ -2081,7 +2051,7 @@ func TestDestroyOrSyncFallback_RunsSynchronouslyWhenWorkerCtxCancelled(t *testin
 	// Force the "workerCtx already cancelled" branch.
 	mgr.workerCancel()
 
-	mgr.destroyOrSyncFallback(50050, "pve1", "")
+	mgr.destroyKnownClone(mgr.targetVM(50050, "pve1"), "")
 
 	fp.mu.Lock()
 	require.Contains(t, fp.destroys, 50050,
@@ -2101,7 +2071,7 @@ func TestDestroyOrSyncFallback_AsyncWhenWorkerCtxLive(t *testing.T) {
 	fp := &fakeProv{}
 	mgr := newTestManager(t, st, fp, Config{DrainTimeout: 1 * time.Second})
 
-	mgr.destroyOrSyncFallback(50051, "pve1", "")
+	mgr.destroyKnownClone(mgr.targetVM(50051, "pve1"), "")
 
 	// Wait for the async destroy to land.
 	done := make(chan struct{})
@@ -2884,7 +2854,7 @@ func TestDestroy_RunnerIDSetDuringDestroyIsObserved(t *testing.T) {
 	_, err := st.UpdateState(10060, store.StateHot, store.StateDestroying, nil)
 	require.NoError(t, err)
 
-	mgr.destroy(context.Background(), 10060, "pve1")
+	mgr.destroy(context.Background(), mgr.targetVM(10060, "pve1"))
 
 	select {
 	case <-stamped:
@@ -2933,7 +2903,7 @@ func TestDestroy_OnRunnerOrphanedErrorDoesNotBlockDestroy(t *testing.T) {
 	_, err := st.UpdateState(10042, store.StateHot, store.StateDestroying, nil)
 	require.NoError(t, err)
 
-	mgr.destroy(context.Background(), 10042, "pve1")
+	mgr.destroy(context.Background(), mgr.targetVM(10042, "pve1"))
 
 	// Callback fired exactly once.
 	require.Equal(t, int32(1), atomic.LoadInt32(&callbackInvocations))
@@ -2966,7 +2936,7 @@ func TestDestroy_ProvFailureEmitsMetricAndLeavesRowForRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	before := testutil.ToFloat64(mgr.metrics.ProxmoxErrors.WithLabelValues("test", "destroy", "pve1"))
-	mgr.destroy(context.Background(), 10042, "pve1")
+	mgr.destroy(context.Background(), mgr.targetVM(10042, "pve1"))
 	after := testutil.ToFloat64(mgr.metrics.ProxmoxErrors.WithLabelValues("test", "destroy", "pve1"))
 
 	require.Equal(t, before+1, after,
@@ -3023,7 +2993,7 @@ func TestDestroy_OnRunnerOrphanedRunsEvenWhenParentCtxCancelled(t *testing.T) {
 	parentCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	mgr.destroy(parentCtx, 10050, "pve1")
+	mgr.destroy(parentCtx, mgr.targetVM(10050, "pve1"))
 
 	require.Equal(t, int32(1), atomic.LoadInt32(&invocations),
 		"OnRunnerOrphaned must fire exactly once even with a cancelled parent ctx")

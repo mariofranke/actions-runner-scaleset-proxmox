@@ -138,18 +138,35 @@ for the original behavior. This requires `enabled: true` and
 same process. Independent processes cannot see each other's pending claims.
 
 Admission uses the smaller of physical headroom and the remaining runner
-budget. A foreign guest only consumes physical headroom. A reservation
-counts in full until the VM appears, then contributes just the difference
-between requested and observed memory. Confirmed VM deletion releases the
-claim. Cached rows can delay capacity reuse until the next refresh. Failed
-refreshes defer new work. A lost cleanup confirmation can hold capacity
-until reconciliation succeeds. Inspect the VM before manual recovery.
+budget. Foreign guests outside the reserved ranges consume only physical
+headroom. Pending clones count in full. Observed VMs add only the difference
+between the reserved and reported size. A missing row cannot free a claim.
+A failed refresh pauses admissions. A cached row can delay reuse.
 
-The ledger is in memory. After a restart the orchestrator depends on
-Proxmox reporting all guests and their configured memory. Drain before a
-planned restart and check for outstanding clones before resuming after a
-crash. This control covers admissions by one active process, with no
-cross-process locking, preemption or guaranteed scheduling order.
+A successful delete releases the claim. For an out-of-band removal on a
+single configured node, the next fresh inventory must omit the guest while
+the node is online. A separate configuration read must then explicitly
+identify that exact VM as absent. Only completed, previously observed
+clones and recovered guests are eligible. Unknown outcomes are held for
+manual inspection. Local rows and GitHub registrations may still require
+cleanup even after the memory claim is released.
+
+**Operating limits of the pilot**
+
+- Keep one active manager and exclusive VMID ranges on one node. Disable
+  prewarming and eviction. External writes between identity checks and the
+  Proxmox delete are outside the manager's lock.
+- Drain before upgrades and planned restarts. In particular, remove legacy
+  runner guests through the old manager before changing versions. They lack
+  the per-clone identity, so automatic deletion will refuse them.
+- Keep automatic restart disabled during the pilot. After an interrupted
+  clone or a crash, pause dispatch and review Proxmox clone tasks, guests
+  and GitHub jobs. Wait for terminal tasks and resolve any ambiguous guest
+  before restarting. Never delete a VM based only on its ID.
+- Check recovery for every scale set and compare the committed-memory
+  metric with actual allocations before resuming. The ledger is in memory.
+  After process loss it cannot reconstruct a task absent from all inventories.
+  There is no cross-process locking, preemption or guaranteed scheduling order.
 
 ### Deferral is backpressure, not failure
 

@@ -119,11 +119,8 @@ func TestClone_PowerOnFailsAfterRow_LandsTerminal(t *testing.T) {
 	require.Empty(t, trusted, "a boot-failed clone must never land in Hot/Warm/Booting")
 }
 
-// TestClone_IPAMAllocateFailure_RowDestroyed (#356) makes prepareClone's
-// IPAM Allocate fail. The provisioning row already exists, so
-// handleCloneFailure must mark it Destroying and queue a destroy — the
-// Proxmox Clone call must never fire, and the row must be reaped.
-func TestClone_IPAMAllocateFailure_RowDestroyed(t *testing.T) {
+// IPAM fails before the clone. Only the local row and lease may be removed.
+func TestClone_IPAMAllocateFailure_RowRemoved(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{}
@@ -135,12 +132,11 @@ func TestClone_IPAMAllocateFailure_RowDestroyed(t *testing.T) {
 
 	mgr.reconcileOnce(context.Background())
 
-	require.Eventually(t, func() bool {
-		fp.mu.Lock()
-		defer fp.mu.Unlock()
-		return len(fp.destroys) >= 1
-	}, 2*time.Second, 10*time.Millisecond,
-		"an IPAM allocate failure must queue a destroy for the orphaned row")
+	mgr.wg.Wait()
+	fp.mu.Lock()
+	destroys := len(fp.destroys)
+	fp.mu.Unlock()
+	require.Zero(t, destroys, "a local IPAM error cannot authorize a Proxmox delete")
 
 	// The Proxmox clone must NOT have been attempted — the failure is
 	// upstream of it.
@@ -150,17 +146,14 @@ func TestClone_IPAMAllocateFailure_RowDestroyed(t *testing.T) {
 	require.Zero(t, clones, "clone must not be called when IPAM allocation fails")
 
 	// Row reaped, and the failed Allocate left nothing held (no lease
-	// leak). Release is idempotent and may be called during destroy.
+	// leak). Release is idempotent.
 	require.Eventually(t, func() bool { return storeEmpty(t, st) },
 		2*time.Second, 10*time.Millisecond, "row must be removed after IPAM failure")
 	_, _, held := alloc.snapshot()
 	require.Zero(t, held, "a failed Allocate must not leak a lease")
 }
 
-// TestClone_IPAMAllocateAndReleaseFail_RowStillReaped (#356) is the
-// double-failure variant: Allocate fails (triggering the destroy path)
-// and the subsequent Release ALSO errors. The Release error is
-// best-effort/logged; the row must still be deleted rather than wedged.
+// Local bookkeeping must finish even when the allocator also fails release.
 func TestClone_IPAMAllocateAndReleaseFail_RowStillReaped(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
@@ -174,13 +167,9 @@ func TestClone_IPAMAllocateAndReleaseFail_RowStillReaped(t *testing.T) {
 
 	mgr.reconcileOnce(context.Background())
 
-	// destroy() attempts the (idempotent) IPAM release AFTER deleting the
-	// row; wait on the release count so we observe the whole path.
-	require.Eventually(t, func() bool {
-		_, releases, _ := alloc.snapshot()
-		return releases >= 1
-	}, 2*time.Second, 10*time.Millisecond,
-		"destroy must still attempt the (idempotent) release even after an allocate failure")
+	mgr.wg.Wait()
+	_, releases, _ := alloc.snapshot()
+	require.Equal(t, 1, releases)
 	require.True(t, storeEmpty(t, st),
 		"row must be reaped even when both IPAM Allocate and Release error")
 	_, _, held := alloc.snapshot()

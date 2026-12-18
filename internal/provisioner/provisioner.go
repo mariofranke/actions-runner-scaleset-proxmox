@@ -75,10 +75,11 @@ var (
 // treats as the default profile). Other call sites that construct VM
 // without a profile context can leave it empty.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	Instance string
+	VMID     int
+	Node     string
+	Name     string
+	Profile  string
 }
 
 // CloneOptions are passed to [Provisioner.Clone]. NewVMID is allocated by
@@ -96,6 +97,7 @@ type VM struct {
 // is resized via the resize endpoint when the requested size exceeds
 // the template's current disk.
 type CloneOptions struct {
+	Instance  string
 	NewVMID   int
 	Node      string
 	Name      string
@@ -440,7 +442,7 @@ func (p *pmox) Ping(ctx context.Context) error {
 var templateDiscoveryTimeoutPerNode = 30 * time.Second
 
 // listOwnedVMsTimeoutPerNode caps how long ListOwnedVMs may spend
-// querying a single node before logging a warn and moving on.
+// querying a single node before returning an incomplete-scan error.
 // sweepProxmoxOrphans runs every reconcile tick; a hung node would
 // otherwise stall the tick for the HTTP client's full timeout (~60s).
 // Tests may override this.
@@ -632,7 +634,7 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		}
 	}
 
-	return &VM{VMID: newID, Node: resultNode, Name: opts.Name}, nil
+	return &VM{VMID: newID, Node: resultNode, Name: opts.Name, Instance: opts.Instance}, nil
 }
 
 // applyFirewall attaches the configured datacenter security group to a
@@ -759,6 +761,9 @@ func buildCloneConfig(scaleSetName string, opts CloneOptions, firewallOn bool) (
 	initial, err := tags.Initial(scaleSetName, opts.Profile, opts.TemplateClass)
 	if err != nil {
 		return nil, fmt.Errorf("compute initial tags: %w", err)
+	}
+	if opts.Instance != "" {
+		initial = append(initial, tags.InstancePrefix+opts.Instance)
 	}
 	configOpts := []proxmox.VirtualMachineOption{
 		{Name: "tags", Value: tags.Encode(initial)},
@@ -972,39 +977,70 @@ func (p *pmox) stopInternal(ctx context.Context, pVM *proxmox.VirtualMachine) er
 	return nil
 }
 
-// Destroy stops (if needed) and deletes a VM. Idempotent: a missing VM is
-// treated as success.
-func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
-	pVM, err := p.getVM(ctx, vm)
+// VMConfigMissing is intentionally specific to Proxmox's per-VM error.
+// An unavailable node, an HTTP 404 or a missing task is ambiguous.
+func VMConfigMissing(err error, node string, vmid int) bool {
+	if err == nil || node == "" || vmid <= 0 {
+		return false
+	}
+	path := fmt.Sprintf("Configuration file 'nodes/%s/qemu-server/%d.conf' does not exist", node, vmid)
+	return strings.Contains(err.Error(), path)
+}
+
+// deletionTarget resolves the node separately. A missing node or task
+// never proves VM absence. The configured VM identity must still match.
+func (p *pmox) deletionTarget(ctx context.Context, vm *VM) (*proxmox.VirtualMachine, error) {
+	node, err := p.cli.Node(ctx, vm.Node)
 	if err != nil {
-		if isNotFound(err) {
-			return nil
+		return nil, fmt.Errorf("resolve node before delete: %w", err)
+	}
+	v, err := node.VirtualMachine(ctx, vm.VMID)
+	if err != nil {
+		// Only a VM-specific absence on this endpoint is idempotent.
+		if VMConfigMissing(err, vm.Node, vm.VMID) {
+			return nil, nil
 		}
+		return nil, fmt.Errorf("resolve VM before delete: %w", err)
+	}
+	if vm.Name == "" || vm.Instance == "" || v.Name != vm.Name || int(v.VMID) != vm.VMID ||
+		(p.vmNamePrefix != "" && vm.Name != fmt.Sprintf("%s%d", p.vmNamePrefix, vm.VMID)) ||
+		(p.cfg.VMIDRange.Max > 0 && (vm.VMID < p.cfg.VMIDRange.Min || vm.VMID > p.cfg.VMIDRange.Max)) {
+		return nil, fmt.Errorf("refusing delete of VM %d: %w", vm.VMID, tags.ErrNotOwned)
+	}
+	// Read the current configuration rather than trusting a cached inventory.
+	var cfg struct{ Name, Tags string }
+	endpoint := fmt.Sprintf("/nodes/%s/qemu/%d/config", vm.Node, vm.VMID)
+	if err := p.cli.Get(ctx, endpoint, &cfg); err != nil {
+		return nil, fmt.Errorf("verify delete identity: %w", err)
+	}
+	if cfg.Name != vm.Name || !tags.IsOwnedBy(cfg.Tags, p.scaleSetName) || tags.InstanceOf(cfg.Tags) != vm.Instance {
+		return nil, fmt.Errorf("refusing delete of changed VM %d: %w", vm.VMID, tags.ErrNotOwned)
+	}
+	return v, nil
+}
+
+// Destroy checks identity both before shutdown and before removal. The
+// checks narrow but cannot close a race with an external VMID allocator.
+func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
+	pVM, err := p.deletionTarget(ctx, vm)
+	if err != nil || pVM == nil {
 		return err
 	}
-	// Reuse the resolved handle for the stop step — Destroy is on the
-	// hot drain path so an extra round trip per VM matters at scale.
-	if err := p.stopInternal(ctx, pVM); err != nil {
-		p.log.Warn("stop before destroy failed; proceeding to delete anyway", "vmid", vm.VMID, "err", err)
+	if pVM.Status != "stopped" {
+		if err := p.stopInternal(ctx, pVM); err != nil {
+			return fmt.Errorf("stop before delete: %w", err)
+		}
 	}
-	// nil options = all delete defaults (go-proxmox v0.8.1 added the
-	// second arg; nil preserves the prior no-purge behavior).
+	pVM, err = p.deletionTarget(ctx, vm)
+	if err != nil || pVM == nil {
+		return err
+	}
 	task, err := pVM.Delete(ctx, nil)
 	if err != nil {
-		if isNotFound(err) {
-			return nil
-		}
 		return fmt.Errorf("delete vm: %w", classifyProxmoxError(err))
 	}
 	if err := awaitTask(ctx, task, 120); err != nil {
-		// Mid-task 404 → idempotent success (VM disappeared while we
-		// were tearing it down — common with another orchestrator).
-		classified := classifyProxmoxError(err)
-		if errors.Is(classified, ErrVMNotFound) {
-			p.recentlyDestroyed.Set(vm.VMID, time.Now(), ttlcache.DefaultTTL)
-			return nil
-		}
-		return fmt.Errorf("await delete: %w", classified)
+		return fmt.Errorf("await delete: %w", classifyProxmoxError(err))
 	}
 	// PVE has finished the qmdestroy task. Record the timestamp so the
 	// pool's allocateVMID skips this VMID until the configured cooldown
@@ -1089,39 +1125,34 @@ func (p *pmox) WaitReady(ctx context.Context, vm *VM, timeout time.Duration) err
 	return nil
 }
 
-// ListOwnedVMs returns every VM the orchestrator should consider its
-// own, scanned across all nodes. A VM is considered ours when EITHER:
-//
-//   - It carries our owner tag (the normal case), OR
-//   - It has our VM-name prefix AND its VMID is inside our configured
-//     range. This catches the rare "clone returned but tag-apply
-//     crashed" case where the VM exists in Proxmox but is missing the
-//     tag the first detection layer relies on.
-//
-// Used by the crash-recovery pass on startup; the manager destroys
-// every result whose VMID isn't already tracked in the in-memory store.
+// ListOwnedVMs returns tagged guests plus untagged candidates that
+// match both prefix and range. Candidates require further verification.
+// Partial node inventories cannot authorize adoption or deletion.
 func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 	statuses, err := p.cli.Nodes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+	if len(statuses) == 0 {
+		return nil, errors.New("list-owned: empty node list")
+	}
 	var out []*VM
+	var incomplete error
 	for _, ns := range statuses {
 		// Per-node timeout so one hung Proxmox node cannot pin the
 		// reconciler's orphan-sweep tick for the full HTTP client
-		// timeout. On timeout we log + skip the node; partial results
-		// are still returned to the caller.
+		// timeout. Partial data is diagnostic only and always carries an error.
 		nodeCtx, cancel := context.WithTimeout(ctx, listOwnedVMsTimeoutPerNode)
 		node, err := p.cli.Node(nodeCtx, ns.Node)
 		if err != nil {
 			cancel()
-			p.log.Warn("list-owned: get node failed; skipping", "node", ns.Node, "err", err)
+			incomplete = errors.Join(incomplete, fmt.Errorf("list-owned: get node %s: %w", ns.Node, err))
 			continue
 		}
 		vms, err := node.VirtualMachines(nodeCtx)
 		cancel()
 		if err != nil {
-			p.log.Warn("list-owned: list vms failed; skipping", "node", ns.Node, "err", err)
+			incomplete = errors.Join(incomplete, fmt.Errorf("list-owned: list vms %s: %w", ns.Node, err))
 			continue
 		}
 		for _, v := range vms {
@@ -1130,7 +1161,7 @@ func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 			}
 		}
 	}
-	return out, nil
+	return out, incomplete
 }
 
 // classifyVM decides whether a single scanned VM belongs to the
@@ -1174,7 +1205,27 @@ func (p *pmox) classifyVM(v *proxmox.VirtualMachine, node string) (*VM, bool) {
 	if owned {
 		profile = tags.ProfileOf(v.Tags)
 	}
-	return &VM{VMID: vmid, Node: node, Name: v.Name, Profile: profile}, true
+	var instance string
+	if owned {
+		instance = tags.InstanceOf(v.Tags)
+	}
+	return &VM{VMID: vmid, Node: node, Name: v.Name, Profile: profile, Instance: instance}, true
+}
+
+// OccupiedVMIDs includes foreign guests and containers. This reduces
+// collisions but the POST can still lose a race. Never clean up by ID alone.
+func (p *pmox) OccupiedVMIDs(ctx context.Context) (map[int]bool, error) {
+	var resources proxmox.ClusterResources
+	if err := p.cli.Get(ctx, "/cluster/resources", &resources); err != nil {
+		return nil, err
+	}
+	occupied := make(map[int]bool)
+	for _, r := range resources {
+		if r.VMID > 0 {
+			occupied[int(r.VMID)] = true
+		}
+	}
+	return occupied, nil
 }
 
 // getVM resolves *VM into the library's *proxmox.VirtualMachine.

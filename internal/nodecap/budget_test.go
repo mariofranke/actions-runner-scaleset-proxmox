@@ -138,5 +138,9 @@ func TestRunnerBudgetRefusesStaleDataAndUnconfirmedEviction(t *testing.T) {
 	rs.setRows([]map[string]any{nodeRow("pve1", 128*gib, 64)})
 	_, ok, err = a.Reserve(t.Context(), "pve1", shape)
 	require.NoError(t, err)
+	require.False(t, ok, "a missing row alone does not confirm a manual deletion")
+	a.ConfirmDestroyed(10001)
+	_, ok, err = a.Reserve(t.Context(), "pve1", shape)
+	require.NoError(t, err)
 	require.True(t, ok)
 }

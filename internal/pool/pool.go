@@ -289,6 +289,12 @@ const Unlimited = math.MaxInt32
 // Kept as a narrow interface so manager tests can drive admission
 // decisions directly instead of standing up a Proxmox client.
 type CapacityAdmitter interface {
+	// Restore outstanding claims before admitting any new work.
+	BeginRecovery(names []string)
+	Recover(name string, guests []nodecap.RecoveredGuest)
+	HoldsVMID(vmid int) bool
+	CloneCompleted(vmid int)
+
 	// ConfirmDestroyed releases any budget held through destruction.
 	ConfirmDestroyed(vmid int)
 

@@ -179,6 +179,11 @@ func IsOwnedBy(wireTags, scaleSetName string) bool {
 		return false
 	}
 	decoded := Decode(wireTags)
+	for _, item := range decoded {
+		if strings.HasPrefix(item, ownerPrefix) && item != owner {
+			return false
+		}
+	}
 	return slices.Contains(decoded, Marker) && slices.Contains(decoded, owner)
 }
 
@@ -195,4 +200,25 @@ func sanitize(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// InstancePrefix identifies one clone generation, independent of VMID.
+const InstancePrefix = "gh-scaleset-instance-"
+
+var instanceRE = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+// InstanceOf rejects missing, malformed and duplicate clone identifiers.
+func InstanceOf(wireTags string) string {
+	var found string
+	for _, item := range Decode(wireTags) {
+		id, ok := strings.CutPrefix(item, InstancePrefix)
+		if !ok {
+			continue
+		}
+		if found != "" || !instanceRE.MatchString(id) {
+			return ""
+		}
+		found = id
+	}
+	return found
 }

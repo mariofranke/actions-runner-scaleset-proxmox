@@ -504,7 +504,7 @@ func TestListOwnedVMs_OneHungNodeDoesNotBlock(t *testing.T) {
 	start := time.Now()
 	vms, err := p.ListOwnedVMs(context.Background())
 	elapsed := time.Since(start)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "hung")
 	require.Empty(t, vms, "fast node has no owned VMs")
 	require.Less(t, elapsed, 2*time.Second,
 		"ListOwnedVMs took %s; one hung node should be bounded by listOwnedVMsTimeoutPerNode", elapsed)
@@ -1068,9 +1068,13 @@ func TestDestroy_DoesNotMarkRecentlyDestroyedOnError(t *testing.T) {
 // only protects against PVE still settling our own teardown.
 func TestDestroy_TreatsMissingVMAsIdempotent(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/nodes/pve1/status" {
+			_, _ = io.WriteString(w, `{"data":{}}`)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"errors":{"vm":"VM does not exist"}}`))
+		_, _ = io.WriteString(w, `{"errors":{"vm":"Configuration file 'nodes/pve1/qemu-server/10042.conf' does not exist"}}`)
 	}))
 	defer srv.Close()
 
@@ -1081,12 +1085,7 @@ func TestDestroy_TreatsMissingVMAsIdempotent(t *testing.T) {
 		"a no-op Destroy must NOT enter the cooldown set")
 }
 
-// TestListOwnedVMs_PartialNodeFailureReturnsRest: if one node in the
-// cluster is unreachable (returns 500), ListOwnedVMs must log a
-// warning, skip that node, and return VMs from the reachable nodes.
-// A whole-cluster failure was the original symptom captured in
-// production ("provisioner: list nodes: not authorized" when a node
-// was down) — degrading gracefully here is critical.
+// Keep partial results for diagnostics. Callers must see the failure too.
 func TestListOwnedVMs_PartialNodeFailureReturnsRest(t *testing.T) {
 	t.Parallel()
 	mux := http.NewServeMux()
@@ -1119,7 +1118,7 @@ func TestListOwnedVMs_PartialNodeFailureReturnsRest(t *testing.T) {
 	p.cfg.VMIDRange = config.VMIDRange{Min: 10000, Max: 19999}
 
 	vms, err := p.ListOwnedVMs(context.Background())
-	require.NoError(t, err, "a partial failure must NOT cause the whole call to error")
+	require.ErrorContains(t, err, "pve-bad")
 	require.Len(t, vms, 1, "the reachable node's VMs must still be returned")
 	require.Equal(t, 10005, vms[0].VMID)
 }

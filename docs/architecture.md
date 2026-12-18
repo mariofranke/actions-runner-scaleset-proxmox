@@ -69,18 +69,22 @@ force-destroys:
 - `running` rows whose runner went idle past `running_idle_grace`,
 - runners that registered and then went offline past `assigned_offline_grace`.
 
-Optionally set `github.running_offline_grace: 5m`. For a running job,
-the time window begins at the first missing or offline observation and
-requires at least two complete polls. Healthy observations, incomplete
-lists and a change of job reset the window. The default of zero preserves
-the original rules. Normal job completion still releases the VM promptly.
+With `github.running_offline_grace: 5m`, forced recovery of a running
+job requires at least two complete polls spanning five minutes **and**
+a row age of at least `running_idle_grace`. Missing and offline observations
+share one window. Idle observations have a separate window. A busy signal,
+a failed or partial list, a different registration or a new job resets it.
+For example, with a 35-minute minimum and a first offline observation at
+minute 10, recovery starts no earlier than minute 35. A first idle observation
+at minute 120 cannot trigger recovery before minute 125. The default value
+of zero disables the extra window. Normal job completion remains immediate.
 This adapts the consecutive-observation guard from
 [Translatent's change 252a90e](https://github.com/Translatent/actions-runner-scaleset-proxmox/commit/252a90e600016450c9143b1da23047a6fef6cdd0)
 with a single opt-in duration and an identity per running job.
 
-It also sweeps Proxmox for VMs carrying the orchestrator's owner tags but with
-no matching local row — with `orphan_grace` so the sweep doesn't race the boot
-pipeline — and removes orphan GitHub runner registrations whose VM is gone.
+In shared-budget mode, unknown VMs and idle registrations without local
+rows are logged for review after `orphan_grace`. They are never removed
+by the orphan sweeps. Busy registrations are left alone.
 
 Both loops' timings are configurable under `github:` and `pool:` in
 [config.example.yaml](../config.example.yaml).
@@ -91,38 +95,26 @@ State lives in-process in
 [hashicorp/go-memdb](https://github.com/hashicorp/go-memdb). There is no
 on-disk database and no migrations.
 
-When a process becomes leader it reconciles its empty view against Proxmox by
-listing VMs tagged as owned by this scale set and **adopting** them — VMs left
-behind by a crashed process or a previous leader are inherited, not destroyed,
-so in-flight jobs survive a restart or a failover.
+A new leader reads the inventory before starting a listener. A failed
+node query, failed or truncated GitHub list, unknown power state or failed
+store update aborts the pass. The supervisor retries with a new store.
 
-Two predicates identify an owned VM:
+With a shared runner ceiling, all configured scale sets must finish that
+pass before any new clone can reserve resources. A running VM must have
+a matching GitHub registration. Even if the first poll says idle, it
+inherits the full running-job grace period. A stopped guest with a busy
+registration blocks recovery. Other verified stopped guests enter the
+warm tier in destroy mode. Each guest counts against the budget.
 
-- it carries the owner tag (the normal case), **or**
-- its name matches the orchestrator's VM-name prefix **and** its VMID falls
-  inside the configured `vmid_range`.
-
-The second predicate catches the rare "clone returned but the tag-apply
-crashed" window. Both conditions must hold, so a human-created VM that merely
-happens to sit in the range is never reaped.
-
-Each adopted VM is classified from its Proxmox power state joined against the
-GitHub runners list:
-
-| Observed | Adopted as |
-| --- | --- |
-| Powered off | `warm` |
-| Running, no GitHub runner | `hot` |
-| Running, runner busy | `running` |
-| Running, runner online and idle | `assigned` |
-| Running, runner offline | `assigned` |
-| Power query failed | `hot` (safe fallback) |
-
-Adoption only has to be approximately right — the REST reconciler converges any
-misclassification on its next tick. Adoption is best-effort per VM: a failure
-on one VM is logged and the pass continues. If `ListOwnedVMs` itself fails
-(Proxmox unreachable), the process continues with an empty pool and the orphan
-sweep reaps anything stranded once Proxmox recovers.
+The manager checks allocated IDs against live cluster resources, local
+rows, existing reservations, active deletes and the reuse cooldown. The
+check and the clone are separate requests. Every successful managed clone
+receives a random `gh-scaleset-instance-<uuid>` tag alongside its owner.
+An old name and VMID alone never establish ownership. A delete checks the
+live identity before shutdown and again before the final delete. An
+unconfirmed clone is quarantined, including after a timeout or ID conflict.
+See [pilot recovery](profiles-and-scaling.md#optional-shared-runner-memory-ceiling)
+for the operational limits.
 
 ## Package map
 

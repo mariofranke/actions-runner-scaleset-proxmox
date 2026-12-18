@@ -257,7 +257,7 @@ type GitHubConfig struct {
 	RunningIdleGrace Duration `yaml:"running_idle_grace"`
 
 	// RunningOfflineGrace protects in-flight jobs across consecutive
-	// missing or offline observations. Zero keeps upstream behavior.
+	// missing, offline or idle observations. Zero disables this window.
 	RunningOfflineGrace Duration `yaml:"running_offline_grace"`
 
 	// AssignedOfflineGrace is the same as AssignedGrace but for the

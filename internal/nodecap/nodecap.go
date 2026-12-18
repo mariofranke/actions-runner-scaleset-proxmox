@@ -210,9 +210,11 @@ const (
 // observedMem returns to 0, which would resurrect a merely-zeroed
 // reservation.
 type Accountant struct {
-	cli  *proxmox.Client
-	opts Options
-	log  *slog.Logger
+	pendingRecovery map[string]bool // admission waits for the whole shared pool
+	retired         map[int]bool    // ignore lagging inventory after confirmed destruction
+	cli             *proxmox.Client
+	opts            Options
+	log             *slog.Logger
 
 	// cache holds the most recent /cluster/resources read. Expired
 	// reads return nil from Get; on miss we singleflight a fetch.
@@ -240,6 +242,7 @@ type Accountant struct {
 
 // snapshot is one immutable read of /cluster/resources.
 type snapshot struct {
+	runnerNode map[int]string
 	// nodes maps node name to its physical totals and the sum of the
 	// allocations of the guests it hosts.
 	nodes map[string]nodeTotals
@@ -270,6 +273,9 @@ type reservation struct {
 	shape Shape
 	// vmid is 0 until Bind is called.
 	vmid int
+	// A fresh inventory can only reclaim a known, completed clone.
+	complete bool
+	observed bool
 	// freeing lists VMIDs the caller has committed to destroying in
 	// order to make this reservation fit. Their allocation is credited
 	// back while they are still visible in the snapshot; each entry
@@ -286,6 +292,7 @@ func (r *reservation) Bind(vmid int) {
 	r.acct.mu.Lock()
 	defer r.acct.mu.Unlock()
 	r.vmid = vmid
+	delete(r.acct.retired, vmid)
 }
 
 func (r *reservation) Release() {
@@ -308,6 +315,14 @@ func (a *Accountant) ConfirmDestroyed(vmid int) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.retireLocked(vmid)
+}
+
+func (a *Accountant) retireLocked(vmid int) {
+	if a.retired == nil {
+		a.retired = make(map[int]bool)
+	}
+	a.retired[vmid] = true
 	for id, r := range a.res {
 		if r.vmid == vmid {
 			r.released = true
@@ -429,6 +444,9 @@ func (a *Accountant) ReserveFreeing(ctx context.Context, node string, shape Shap
 // reservation (the eviction path); pass nil for a plain fit check.
 // Caller must hold a.mu.
 func (a *Accountant) fitsLocked(snap *snapshot, node string, shape Shape, extraFreeing []int) bool {
+	if len(a.pendingRecovery) > 0 {
+		return false
+	}
 	totals, known := snap.nodes[node]
 	if !known {
 		// Offline, removed, or outside the declared node list. Never
@@ -661,9 +679,11 @@ func (a *Accountant) resources(ctx context.Context) (*snapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		a.cache.Set(snapshotCacheKey, fresh, ttlcache.DefaultTTL)
+		a.recheckMissing(fetchCtx, fresh)
 		a.mu.Lock()
+		a.rememberInventoryLocked(fresh)
 		a.lastFresh = fresh
+		a.cache.Set(snapshotCacheKey, fresh, ttlcache.DefaultTTL)
 		a.mu.Unlock()
 		return fresh, nil
 	})
@@ -692,10 +712,11 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 		return nil, fmt.Errorf("list cluster resources: %w", err)
 	}
 	snap := &snapshot{
-		nodes:     map[string]nodeTotals{},
-		guestMem:  map[int]uint64{},
-		guestVCPU: map[int]int{},
-		takenAt:   time.Now(),
+		nodes:      map[string]nodeTotals{},
+		runnerNode: make(map[int]string),
+		guestMem:   map[int]uint64{},
+		guestVCPU:  map[int]int{},
+		takenAt:    time.Now(),
 	}
 	want := func(name string) bool {
 		return len(a.opts.Nodes) == 0 || slices.Contains(a.opts.Nodes, name)
@@ -736,6 +757,7 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 			sum.guestMem += r.MaxMem
 			if a.opts.RunnerMemoryLimitBytes > 0 && a.owns(r.Tags, vmid) {
 				sum.runnerMem += r.MaxMem
+				snap.runnerNode[vmid] = r.Node
 			}
 			sum.guestVCPU += vcpu
 			guestSums[r.Node] = sum

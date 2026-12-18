@@ -193,6 +193,9 @@ func Run(ctx context.Context, opts Options) error {
 	// other scale sets keep running. Sibling shutdown still
 	// happens via ctx cancel on process-wide SIGTERM / drain.
 	runLeaderPlane := func(leaderCtx context.Context) error {
+		if capacity != nil {
+			capacity.BeginRecovery(scalesetNames(cfg))
+		}
 		g, ctxg := errgroup.WithContext(leaderCtx)
 		for i := range cfg.Scalesets {
 			entry := cfg.Scalesets[i]
@@ -750,6 +753,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		Canary:               canaryCtrl,
 		ScaleSetName:         entry.Name,
 		VMNamePrefix:         state.vmPrefix,
+		RequireKnownGuests:   cfg.Pool.Capacity.RunnerMemoryLimitMB > 0,
 		VMIDRange:            entryVMIDRange(entry, cfg.Proxmox.VMIDRange),
 		LinkedClones:         cfg.Proxmox.Clone.LinkedOrDefault(),
 		TemplateNode:         state.prov.TemplateNode(),
@@ -777,7 +781,8 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 	}()
 
 	if err := mgr.Adopt(leaderCtx); err != nil {
-		log.Warn("adopt: list-owned-vms failed; starting with empty pool", "scaleset", entry.Name, "err", err)
+		// The existing supervisor retries with a fresh store and backoff.
+		return fmt.Errorf("adopt %s: %w", entry.Name, err)
 	}
 	health.MarkScalesetRecoveryDone(entry.Name)
 	health.MarkProxmoxOK()
@@ -843,6 +848,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		AssignedGrace:        cfg.GitHub.AssignedGrace.D(),
 		RunningIdleGrace:     cfg.GitHub.RunningIdleGrace.D(),
 		RunningOfflineGrace:  cfg.GitHub.RunningOfflineGrace.D(),
+		ReportOnlyOrphans:    cfg.Pool.Capacity.RunnerMemoryLimitMB > 0,
 		AssignedOfflineGrace: cfg.GitHub.AssignedOfflineGrace.D(),
 		OrphanGrace:          cfg.Pool.OrphanGrace.D(),
 		RunnerNamePrefix:     state.vmPrefix,

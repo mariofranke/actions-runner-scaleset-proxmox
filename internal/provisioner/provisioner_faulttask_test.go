@@ -2,8 +2,8 @@ package provisioner
 
 import (
 	"context"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -46,19 +46,23 @@ func TestAwaitTask_StartTaskFailureSurfacesError(t *testing.T) {
 	require.Contains(t, err.Error(), "start")
 }
 
+func seedOwnedGuest(fp *fakeproxmox.Server) *VM {
+	vm := &VM{VMID: 10042, Node: "pve1", Name: "gh-runner-test-scaleset-10042", Instance: "e3fd0373-90ac-4417-9d49-9d4025a574b1"}
+	fp.SeedVM(vm.Node, vm.VMID, vm.Name, true, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset", "gh-scaleset-instance-" + vm.Instance})
+	return vm
+}
+
 func TestAwaitTask_DestroyTaskFailureSurfacesError(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
 	// Seed running so the pre-destroy stop step succeeds and the failure
 	// lands on the qmdestroy task itself.
-	fp.SeedVM("pve1", 10042, "x", true /* running */, nil)
+	vm := seedOwnedGuest(fp)
 	fp.InjectFault(fakeproxmox.Fault{Kind: fakeproxmox.FaultTaskFails, TaskType: "qmdestroy"})
-
 	p := newFaultProvisioner(t, fp)
-	err := p.Destroy(context.Background(), &VM{VMID: 10042, Node: "pve1"})
-	require.Error(t, err, "a failed qmdestroy task must NOT be recorded as a successful destroy (#331: VM would leak)")
-	require.True(t, strings.Contains(err.Error(), "delete") || strings.Contains(err.Error(), "destroy"),
-		"destroy error should mention the failed delete/destroy task, got: %v", err)
+	err := p.Destroy(context.Background(), vm)
+	require.ErrorContains(t, err, "await delete")
+	require.False(t, p.IsRecentlyDestroyed(vm.VMID, time.Hour))
 }
 
 // ---------------------------------------------------------------------------

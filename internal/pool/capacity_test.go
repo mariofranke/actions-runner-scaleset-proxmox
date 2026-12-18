@@ -97,7 +97,11 @@ func (a *fakeAdmitter) Reserve(ctx context.Context, node string, shape nodecap.S
 	return a.reserve(node, shape, nil)
 }
 
-func (a *fakeAdmitter) ConfirmDestroyed(int) {}
+func (a *fakeAdmitter) BeginRecovery([]string)                   {}
+func (a *fakeAdmitter) Recover(string, []nodecap.RecoveredGuest) {}
+func (a *fakeAdmitter) HoldsVMID(int) bool                       { return false }
+func (a *fakeAdmitter) CloneCompleted(int)                       {}
+func (a *fakeAdmitter) ConfirmDestroyed(int)                     {}
 
 func (a *fakeAdmitter) ReserveFreeing(_ context.Context, node string, shape nodecap.Shape, freeing []int) (nodecap.Reservation, bool, error) {
 	a.mu.Lock()

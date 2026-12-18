@@ -159,9 +159,10 @@ type ProfileSpec struct {
 
 // CapacitySpec drives the pool.capacity block.
 type CapacitySpec struct {
-	ReserveMemoryMB    int
-	CPUOvercommitRatio float64
-	EvictIdleForDemand bool
+	RunnerMemoryLimitMB int
+	ReserveMemoryMB     int
+	CPUOvercommitRatio  float64
+	EvictIdleForDemand  bool
 }
 
 // RaftCluster manages the in-process raft transport network shared
@@ -654,6 +655,9 @@ pool:
   capacity:
     enabled: true
     refresh_interval: 100ms
+    {{- if .Capacity.RunnerMemoryLimitMB }}
+    runner_memory_limit_mb: {{.Capacity.RunnerMemoryLimitMB}}
+    {{- end }}
     reserve_memory_mb: {{.Capacity.ReserveMemoryMB}}
     cpu_overcommit_ratio: {{.Capacity.CPUOvercommitRatio}}
     evict_idle_for_demand: {{.Capacity.EvictIdleForDemand}}
