@@ -527,17 +527,20 @@ func TestReconcile_DoesNotShrinkBelowBurstTarget(t *testing.T) {
 
 // TestPromoteToRunning_FromAssigned: the listener missed JobStarted but the
 // reconciler observed the runner as busy on GitHub. The catch-up must move
-// the row Assigned -> Running and stamp the runner+job IDs.
+// the row Assigned -> Running, stamp the runner ID and preserve the job ID.
 func TestPromoteToRunning_FromAssigned(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	seedHot(t, st, 1)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
 
-	_, err := mgr.Acquire(context.Background(), 0, 0)
+	_, err := mgr.Acquire(context.Background(), 9999, 0)
 	require.NoError(t, err)
 
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 555, 9999))
+	observed, err := mgr.ListRows(t.Context())
+	require.NoError(t, err)
+	require.Len(t, observed, 1)
+	require.NoError(t, mgr.PromoteToRunning(t.Context(), observed[0], 555))
 
 	row, err := st.Get(20000)
 	require.NoError(t, err)
@@ -554,7 +557,10 @@ func TestPromoteToRunning_FromHot(t *testing.T) {
 	seedHot(t, st, 1)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
 
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 700, 0))
+	observed, err := mgr.ListRows(t.Context())
+	require.NoError(t, err)
+	require.Len(t, observed, 1)
+	require.NoError(t, mgr.PromoteToRunning(t.Context(), observed[0], 700))
 
 	row, err := st.Get(20000)
 	require.NoError(t, err)
@@ -569,10 +575,13 @@ func TestPromoteToRunning_NoopOnRunning(t *testing.T) {
 	seedHot(t, st, 1)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
 
-	_, err := mgr.Acquire(context.Background(), 0, 0)
+	_, err := mgr.Acquire(context.Background(), 1, 0)
 	require.NoError(t, err)
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 1, 1))
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 1, 1))
+	observed, err := mgr.ListRows(t.Context())
+	require.NoError(t, err)
+	require.Len(t, observed, 1)
+	require.NoError(t, mgr.PromoteToRunning(t.Context(), observed[0], 1))
+	require.NoError(t, mgr.PromoteToRunning(t.Context(), observed[0], 1))
 
 	row, err := st.Get(20000)
 	require.NoError(t, err)
@@ -1383,10 +1392,12 @@ func TestMarkPoisonOrDestroy_CanaryFailureCountedOncePerVMID(t *testing.T) {
 		Profiles: []ProfileSettings{{Name: "p", MaxConcurrentRunners: 5, BootMaxAttempts: 5}},
 	})
 
-	row, err := st.Get(12000)
-	require.NoError(t, err)
-	// Three failed boot attempts on the SAME VMID (all sub-threshold).
+	// Model three distinct boot attempts on the same VM. Replaying one
+	// failed callback after the VM left Booting must now be a no-op.
 	for i := 0; i < 3; i++ {
+		row, err := st.Update(12000, func(v *store.VM) { v.State = store.StateBooting })
+		require.NoError(t, err)
+		mgr.markPoisonOrDestroy(row)
 		mgr.markPoisonOrDestroy(row)
 	}
 

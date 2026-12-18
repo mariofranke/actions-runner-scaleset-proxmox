@@ -155,6 +155,7 @@ type Reconciler struct {
 }
 
 type runningJob struct {
+	instance        string
 	vmid            int
 	runnerID, jobID int64
 	since           time.Time
@@ -601,12 +602,15 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 		if truncated && action.op == opDestroy {
 			continue
 		}
-		if grace := r.cfg.RunningOfflineGrace; grace > 0 && row.State == "running" && action.op == opDestroy {
-			// Active or inconsistent registrations are not evidence that this job ended.
-			if gr.Busy || (present && row.RunnerID != 0 && gr.ID != row.RunnerID) {
+		if r.cfg.RunningOfflineGrace > 0 && present {
+			// A busy runner can transiently be reported as offline.
+			// A name match alone must never overwrite a known runner ID.
+			if (gr.Busy && action.op == opDestroy) || (row.RunnerID != 0 && gr.ID != row.RunnerID) {
 				continue
 			}
-			job := runningJob{vmid: row.VMID, runnerID: row.RunnerID, jobID: row.JobID, since: row.StateSince, idle: ghLabel == "idle"}
+		}
+		if grace := r.cfg.RunningOfflineGrace; grace > 0 && row.State == "running" && action.op == opDestroy {
+			job := runningJob{instance: row.Instance, vmid: row.VMID, runnerID: row.RunnerID, jobID: row.JobID, since: row.StateSince, idle: ghLabel == "idle"}
 			first, seen := previous[job]
 			if !seen {
 				first = now
@@ -632,7 +636,7 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 				r.recordMismatch(row.State, ghLabel, action.mismatchKind)
 			}
 		case opDestroy:
-			r.forceDestroy(ctx, row.VMID, action.destroyMsg, row.State, ghLabel)
+			r.destroyIfUnchanged(ctx, row, action.destroyMsg, ghLabel)
 		}
 	}
 }
@@ -643,7 +647,7 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 // effect — so we surface it via warn-level log AND a metric (which is
 // suitable for on-call alerting) instead of discarding the error.
 func (r *Reconciler) promoteToRunning(ctx context.Context, row pool.RowSnapshot, runnerID int64) {
-	if err := r.pool.PromoteToRunning(ctx, row.VMID, runnerID, row.JobID); err != nil {
+	if err := r.pool.PromoteToRunning(ctx, row, runnerID); err != nil {
 		r.log.Warn("reconcile: promote to running failed",
 			"vmid", row.VMID, "runner_id", runnerID, "db_state", row.State, "err", err)
 		if r.metrics != nil {
@@ -833,12 +837,15 @@ func (r *Reconciler) sweepProxmoxOrphans(ctx context.Context, rows []pool.RowSna
 	}
 }
 
-func (r *Reconciler) forceDestroy(ctx context.Context, vmid int, reason, dbState, ghLabel string) {
-	if err := r.pool.ForceDestroy(ctx, vmid, reason); err != nil {
-		r.log.Warn("reconcile: force destroy failed", "vmid", vmid, "err", err)
+func (r *Reconciler) destroyIfUnchanged(ctx context.Context, row pool.RowSnapshot, reason, ghLabel string) {
+	changed, err := r.pool.DestroyIfUnchanged(ctx, row, reason)
+	if err != nil {
+		r.log.Warn("reconcile: conditional destroy failed", "vmid", row.VMID, "err", err)
 		return
 	}
-	r.recordMismatch(dbState, ghLabel, "destroy")
+	if changed {
+		r.recordMismatch(row.State, ghLabel, "destroy")
+	}
 }
 
 func (r *Reconciler) recordMismatch(dbState, ghState, action string) {

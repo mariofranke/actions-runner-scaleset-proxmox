@@ -92,6 +92,10 @@ type Reservation interface {
 	// no guest row can possibly account for it yet.
 	Bind(vmid int)
 
+	// CancelBeforeDispatch drops this specific claim, even after Bind.
+	// Call only when the provisioner proves no clone request was sent.
+	CancelBeforeDispatch()
+
 	// Release drops an unbound claim, or any claim without a hard
 	// budget. Idempotent — callers wire it into
 	// a sync.OnceFunc and a defer, so the failure paths and the panic
@@ -293,6 +297,18 @@ func (r *reservation) Bind(vmid int) {
 	defer r.acct.mu.Unlock()
 	r.vmid = vmid
 	delete(r.acct.retired, vmid)
+}
+
+func (r *reservation) CancelBeforeDispatch() {
+	r.acct.mu.Lock()
+	defer r.acct.mu.Unlock()
+	// A late error must not cancel a different generation or release
+	// a claim that the inventory has already associated with a guest.
+	if r.acct.res[r.id] != r || r.observed || r.complete {
+		return
+	}
+	r.released = true
+	delete(r.acct.res, r.id)
 }
 
 func (r *reservation) Release() {

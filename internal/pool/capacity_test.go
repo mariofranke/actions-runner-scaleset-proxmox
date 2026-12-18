@@ -68,6 +68,8 @@ func (r *fakeReservation) Bind(vmid int) {
 	r.vmid = vmid
 }
 
+func (r *fakeReservation) CancelBeforeDispatch() { r.Release() }
+
 func (r *fakeReservation) Release() {
 	r.once.Do(func() {
 		r.a.mu.Lock()

@@ -174,9 +174,14 @@ func (f *fakePool) SetRunnerID(_ context.Context, vmid int, runnerID int64) erro
 	f.setRunnerIDCalls = append(f.setRunnerIDCalls, markedRunningCall{VMID: vmid, RunnerID: runnerID})
 	return f.setRunnerIDErr
 }
-func (f *fakePool) PromoteToRunning(context.Context, int, int64, int64) error { return nil }
-func (f *fakePool) ForceDestroy(context.Context, int, string) error           { return nil }
-func (f *fakePool) Preempt(context.Context, int, string) error                { return nil }
+func (f *fakePool) PromoteToRunning(context.Context, pool.RowSnapshot, int64) error { return nil }
+func (f *fakePool) DestroyIfUnchanged(ctx context.Context, row pool.RowSnapshot, reason string) (bool, error) {
+	err := f.ForceDestroy(ctx, row.VMID, reason)
+	return err == nil, err
+}
+
+func (f *fakePool) ForceDestroy(context.Context, int, string) error { return nil }
+func (f *fakePool) Preempt(context.Context, int, string) error      { return nil }
 func (f *fakePool) StampJobMetadata(context.Context, int, pool.JobMetadata) error {
 	return nil
 }

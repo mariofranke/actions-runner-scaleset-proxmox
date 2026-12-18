@@ -104,6 +104,7 @@ type VM struct {
 // int64 with 0 meaning "unset". RecycleCount mirrors the store row's
 // snapshot-rollback recycle counter (always 0 in destroy mode).
 type RowSnapshot struct {
+	Instance     string // One immutable clone generation, including across VMID reuse.
 	VMID         int
 	Node         string
 	Name         string
@@ -200,11 +201,13 @@ type Manager interface {
 	// as Assigned (because the listener-side JobStarted was lost), this
 	// catches us up. Also accepts Hot → Running for the case where a job
 	// got assigned before we even saw the transition. Idempotent.
-	PromoteToRunning(ctx context.Context, vmid int, runnerID, jobID int64) error
+	PromoteToRunning(ctx context.Context, expected RowSnapshot, runnerID int64) error
 
-	// ForceDestroy unconditionally transitions a row to Draining and
-	// kicks destruction. Reason is logged for forensics — typical
-	// callers are the reconciler's stuck-row sweeper and admin API.
+	// DestroyIfUnchanged starts cleanup only for the observation that
+	// triggered it. A stale observation returns (false, nil).
+	DestroyIfUnchanged(ctx context.Context, expected RowSnapshot, reason string) (bool, error)
+
+	// ForceDestroy is an explicit administrative request.
 	ForceDestroy(ctx context.Context, vmid int, reason string) error
 
 	// Preempt destroys an Assigned-but-not-yet-Running VM to free

@@ -32,6 +32,11 @@ import (
 // VMID cannot be located on any node in the cluster.
 var ErrTemplateNotFound = errors.New("provisioner: template VMID not found on any node")
 
+// ErrCloneNotDispatched is returned only when a local check or read
+// failed before entering the library's clone request. Once the request
+// starts, even a timeout leaves its remote outcome ambiguous.
+var ErrCloneNotDispatched = errors.New("provisioner: clone not dispatched")
+
 // ErrLinkedCloneCrossNode indicates a Clone with Linked=true that targets a
 // node different from the template's node. Linked clones must stay on the
 // template's node because they reference its disks.
@@ -535,7 +540,7 @@ func isTemplate(vm *proxmox.VirtualMachine) bool {
 // owner tags. The entry is removed on any return path (success or error).
 func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 	if opts.Linked && opts.Node != p.templateNode {
-		return nil, fmt.Errorf("%w: requested node=%s template_node=%s", ErrLinkedCloneCrossNode, opts.Node, p.templateNode)
+		return nil, fmt.Errorf("%w: %w: requested node=%s template_node=%s", ErrCloneNotDispatched, ErrLinkedCloneCrossNode, opts.Node, p.templateNode)
 	}
 	p.inFlightClones.Set(opts.NewVMID, time.Now(), ttlcache.DefaultTTL)
 	defer p.inFlightClones.Delete(opts.NewVMID)
@@ -543,16 +548,16 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 	templateVMID := resolveTemplateVMID(opts.TemplateVMID, p.cfg.TemplateVMID)
 	templateNodeName, err := p.resolveTemplateNode(ctx, opts)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrCloneNotDispatched, err)
 	}
 
 	templateNode, err := p.cli.Node(ctx, templateNodeName)
 	if err != nil {
-		return nil, fmt.Errorf("get template node: %w", err)
+		return nil, fmt.Errorf("%w: get template node: %w", ErrCloneNotDispatched, err)
 	}
 	templateVM, err := templateNode.VirtualMachine(ctx, templateVMID)
 	if err != nil {
-		return nil, fmt.Errorf("get template vm: %w", err)
+		return nil, fmt.Errorf("%w: get template vm: %w", ErrCloneNotDispatched, err)
 	}
 
 	newID, task, err := templateVM.Clone(ctx, buildLibCloneOptions(opts, templateNodeName))

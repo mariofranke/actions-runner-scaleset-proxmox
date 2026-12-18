@@ -114,11 +114,16 @@ func (f *fakeManager) ListRows(_ context.Context) ([]pool.RowSnapshot, error) {
 	return out, nil
 }
 
-func (f *fakeManager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
+func (f *fakeManager) PromoteToRunning(_ context.Context, row pool.RowSnapshot, runnerID int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.promoteCalls = append(f.promoteCalls, promoteCall{vmid, runnerID, jobID})
+	f.promoteCalls = append(f.promoteCalls, promoteCall{row.VMID, runnerID, row.JobID})
 	return f.promoteErr
+}
+
+func (f *fakeManager) DestroyIfUnchanged(ctx context.Context, row pool.RowSnapshot, reason string) (bool, error) {
+	err := f.ForceDestroy(ctx, row.VMID, reason)
+	return err == nil, err
 }
 
 func (f *fakeManager) ForceDestroy(_ context.Context, vmid int, reason string) error {

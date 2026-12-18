@@ -71,7 +71,7 @@ func (f *fakePool) SetTargetSizes(string, int, int) error {
 	return nil
 }
 
-func (f *fakePool) PromoteToRunning(_ context.Context, _ int, _, _ int64) error {
+func (f *fakePool) PromoteToRunning(_ context.Context, _ pool.RowSnapshot, _ int64) error {
 	return nil
 }
 func (f *fakePool) Preempt(_ context.Context, vmid int, _ string) error {
@@ -83,6 +83,11 @@ func (f *fakePool) Preempt(_ context.Context, vmid int, _ string) error {
 func (f *fakePool) StampJobMetadata(_ context.Context, _ int, _ pool.JobMetadata) error {
 	return nil
 }
+func (f *fakePool) DestroyIfUnchanged(ctx context.Context, row pool.RowSnapshot, reason string) (bool, error) {
+	err := f.ForceDestroy(ctx, row.VMID, reason)
+	return err == nil, err
+}
+
 func (f *fakePool) ForceDestroy(_ context.Context, vmid int, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

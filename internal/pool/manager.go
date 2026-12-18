@@ -137,8 +137,9 @@ type Config struct {
 	RecycleMode string
 
 	ScaleSetName       string
-	RequireKnownGuests bool   // Refuse to adopt an unidentified guest into the shared pool.
-	VMNamePrefix       string // e.g. "gh-runner-<scaleset>-"
+	RequireKnownGuests bool                // Refuse to adopt an unidentified guest into the shared pool.
+	PreviousRunning    map[int]RowSnapshot // In-process supervisor retry only. Never restored from VMID alone.
+	VMNamePrefix       string              // e.g. "gh-runner-<scaleset>-"
 	VMIDRange          config.VMIDRange
 	LinkedClones       bool
 	TemplateNode       string // returned by Provisioner.TemplateNode()
@@ -855,16 +856,13 @@ func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error
 // common case) and Hot → Running (the rare case where GitHub assigned a
 // job before we even observed the assignment). A row already past Running
 // is left alone — this method is idempotent.
-func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
-	ok, err := m.store.UpdateStateIn(vmid,
+func (m *manager) PromoteToRunning(_ context.Context, expected RowSnapshot, runnerID int64) error {
+	vmid := expected.VMID
+	ok, err := m.store.UpdateStateInIf(vmid,
 		[]store.State{store.StateAssigned, store.StateHot},
 		store.StateRunning,
-		func(v *store.VM) {
-			v.RunnerID = runnerID
-			if jobID != 0 {
-				v.JobID = jobID
-			}
-		},
+		func(v *store.VM) bool { return !v.ClonePending && snapshotRow(v) == expected },
+		func(v *store.VM) { v.RunnerID = runnerID },
 	)
 	if err != nil {
 		return fmt.Errorf("promote to running: %w", err)
@@ -875,21 +873,19 @@ func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID 
 	return nil
 }
 
-// ForceDestroy unconditionally transitions a row to Draining and kicks
-// the destroy goroutine. Used by the reconciler when GitHub tells us
-// the runner is gone but the store still thinks it's busy. Reason is
-// logged so the forensic trail is preserved.
-//
-// Concurrent ForceDestroy calls for the same VMID are de-duplicated by
-// CAS: exactly one caller wins the transition into Draining and spawns
-// destroyAsync. Subsequent callers (and callers racing a row that's
-// already Draining/Destroying) observe ok == false and return cleanly,
-// so we don't double-call prov.Destroy or burn duplicate Proxmox /
-// GitHub API budget.
+// ForceDestroy is reserved for explicit administrative requests.
 func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error {
-	if v, err := m.store.Get(vmid); err == nil && v.ClonePending {
-		return fmt.Errorf("VM %d: clone outcome unconfirmed", vmid)
-	}
+	_, err := m.drainForDestroy(vmid, nil, reason)
+	return err
+}
+
+// DestroyIfUnchanged refuses cleanup if a callback changed the identity
+// or state between the GitHub poll and the store write.
+func (m *manager) DestroyIfUnchanged(_ context.Context, expected RowSnapshot, reason string) (bool, error) {
+	return m.drainForDestroy(expected.VMID, &expected, reason)
+}
+
+func (m *manager) drainForDestroy(vmid int, expected *RowSnapshot, reason string) (bool, error) {
 	from := []store.State{
 		store.StateWarm,
 		store.StateBooting,
@@ -899,22 +895,28 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 		store.StateRecycling,
 		store.StatePoison,
 	}
-	var node, profile string
-	ok, err := m.store.UpdateStateIn(vmid, from, store.StateDraining, func(v *store.VM) {
-		node = v.Node
+	var pending bool
+	var target provisioner.VM
+	var profile string
+	ok, err := m.store.UpdateStateInIf(vmid, from, store.StateDraining, func(v *store.VM) bool {
+		pending = v.ClonePending
+		return !pending && (expected == nil || snapshotRow(v) == *expected)
+	}, func(v *store.VM) {
+		target = provisioner.VM{VMID: v.VMID, Node: v.Node, Name: v.Name, Instance: v.Instance}
 		profile = v.Profile
 	})
 	if err != nil {
-		return fmt.Errorf("force destroy: cas: %w", err)
+		return false, fmt.Errorf("force destroy: cas: %w", err)
+	}
+	if pending {
+		return false, fmt.Errorf("VM %d: clone outcome unconfirmed", vmid)
 	}
 	if !ok {
-		// Either the row is gone, or it's already Draining/Destroying
-		// — another caller owns its teardown. Nothing more to do.
-		return nil
+		return false, nil
 	}
 	m.log.Warn("force destroy", "vmid", vmid, "reason", reason)
-	m.destroyAsync(vmid, node, profile)
-	return nil
+	m.enqueueDestroy(target, profile)
+	return true, nil
 }
 
 // Preempt destroys an Assigned-but-not-yet-Running VM to free
@@ -958,6 +960,21 @@ func (m *manager) Preempt(_ context.Context, vmid int, reason string) error {
 	return nil
 }
 
+func snapshotRow(r *store.VM) RowSnapshot {
+	return RowSnapshot{Instance: r.Instance,
+		VMID:         r.VMID,
+		Node:         r.Node,
+		Name:         r.Name,
+		Profile:      r.Profile,
+		State:        string(r.State),
+		JobID:        r.JobID,
+		RunnerID:     r.RunnerID,
+		RecycleCount: r.RecycleCount,
+		StateSince:   r.StateSince,
+		CreatedAt:    r.CreatedAt,
+	}
+}
+
 // ListRows returns a snapshot of every non-terminal VM row for the
 // GitHub reconciler. Terminal rows (Draining, Destroying) are excluded
 // because the reconciler shouldn't second-guess in-flight destruction.
@@ -993,18 +1010,7 @@ func (m *manager) ListRows(_ context.Context) ([]RowSnapshot, error) {
 	}
 	out := make([]RowSnapshot, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, RowSnapshot{
-			VMID:         r.VMID,
-			Node:         r.Node,
-			Name:         r.Name,
-			Profile:      r.Profile,
-			State:        string(r.State),
-			JobID:        r.JobID,
-			RunnerID:     r.RunnerID,
-			RecycleCount: r.RecycleCount,
-			StateSince:   r.StateSince,
-			CreatedAt:    r.CreatedAt,
-		})
+		out = append(out, snapshotRow(r))
 	}
 	return out, nil
 }
@@ -1134,14 +1140,19 @@ func (m *manager) Adopt(ctx context.Context) error {
 		}
 	}
 
+	var spent []*store.VM
 	recovered := make([]nodecap.RecoveredGuest, 0, len(pmoxVMs))
 	for _, pv := range pmoxVMs {
 		if m.cfg.RequireKnownGuests && (pv.Instance == "" || pv.VMID < m.cfg.VMIDRange.Min || pv.VMID > m.cfg.VMIDRange.Max ||
 			pv.Name != fmt.Sprintf("%s%d", m.cfg.VMNamePrefix, pv.VMID)) {
 			return fmt.Errorf("adopt: unverified guest %d, inspect before starting shared pool", pv.VMID)
 		}
-		if err := m.adoptOne(ctx, pv, runners); err != nil {
+		row, err := m.adoptOne(ctx, pv, runners)
+		if err != nil {
 			return fmt.Errorf("adopt VM %d: %w", pv.VMID, err)
+		}
+		if row.State == store.StateDraining {
+			spent = append(spent, row)
 		}
 		ps := m.profileOf(pv.Profile)
 		if ps == nil {
@@ -1152,15 +1163,20 @@ func (m *manager) Adopt(ctx context.Context) error {
 	if budget := m.cfg.Capacity; budget != nil {
 		budget.Recover(m.cfg.ScaleSetName, recovered)
 	}
+	// Only act when adoption has validated the whole scale set. Never
+	// promote an inherited disposable disk into the next job's VM.
+	for _, row := range spent {
+		m.enqueueDestroy(provisioner.VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Instance: row.Instance}, row.Profile)
+	}
 	return nil
 }
 
 // adoptOne classifies a single inherited VM and inserts it into the
 // store. Propagate uncertainty so the next attempt starts from a clean store.
-func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) error {
+func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) (*store.VM, error) {
 	state, kind, runnerID, err := m.classifyAdoption(ctx, pv, runners)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Route the adopted VM into a known profile. An unrecognised
 	// profile name (operator removed a profile config but VMs from
@@ -1218,7 +1234,7 @@ func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[
 		HasRecycleSnapshot: m.snapshotRecycle(),
 	}
 	if err := m.store.Insert(row); err != nil {
-		return fmt.Errorf("insert: %w", err)
+		return nil, fmt.Errorf("insert: %w", err)
 	}
 	m.log.Info("adopt: inherited vm",
 		"vmid", pv.VMID, "node", pv.Node, "name", pv.Name, "profile", profile,
@@ -1229,7 +1245,7 @@ func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[
 	if recycleOnAdopt {
 		m.rollbackAsync(pv.VMID, pv.Node, pv.Name, profile)
 	}
-	return nil
+	return row, nil
 }
 
 // adoptionKey is the explicit state matrix axis: each cell maps a
@@ -1288,6 +1304,16 @@ func (m *manager) classifyAdoption(ctx context.Context, pv *provisioner.VM, runn
 	if m.cfg.RequireKnownGuests {
 		if power == "running" {
 			if !present || gr.ID == 0 {
+				// The last worker saw this exact VM running. A missing
+				// registration on retry may mean either a lost completion
+				// or a job still in flight. Restart the full running grace.
+				prev, known := m.cfg.PreviousRunning[pv.VMID]
+				if !present && m.cfg.RunnerLister != nil && known && prev.State == "running" &&
+					prev.RunnerID > 0 && prev.VMID == pv.VMID && prev.Instance != "" && prev.Instance == pv.Instance &&
+					prev.Name == pv.Name && prev.Node == pv.Node {
+					m.log.Warn("adopt: preserving previously running guest during registration gap", "vmid", pv.VMID)
+					return store.StateRunning, store.PoolKindHot, prev.RunnerID, nil
+				}
 				return "", "", 0, errors.New("running VM missing from GitHub inventory")
 			}
 			// A single idle/offline response at startup must not shorten
@@ -1296,6 +1322,9 @@ func (m *manager) classifyAdoption(ctx context.Context, pv *provisioner.VM, runn
 		}
 		if gr.Busy {
 			return "", "", 0, errors.New("stopped VM but GitHub still reports an active job")
+		}
+		if !m.snapshotRecycle() {
+			return store.StateDraining, store.PoolKindWarm, 0, nil
 		}
 	}
 	key := adoptionKey{
@@ -2120,7 +2149,7 @@ type clonePrep struct {
 
 	// Release is idempotent. Hard-budget claims survive an ambiguous
 	// clone failure after Bind, even if no guest row is visible yet.
-	releaseCapacity func()
+	claim capacityClaim
 }
 
 // runClone is the body of an async clone goroutine. The caller
@@ -2328,7 +2357,7 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 		kind:          kind,
 		poweredOn:     poweredOn,
 
-		releaseCapacity: claim.release,
+		claim: claim,
 	}
 
 	// Allocate a static IP (if the profile's IPAM is non-noop)
@@ -2416,10 +2445,29 @@ func (m *manager) handleCloneFailure(prep *clonePrep, err error) {
 	if m.metrics != nil {
 		m.metrics.VMsTotal.WithLabelValues(m.cfg.ScaleSetName, prep.profileName, "clone-failed").Inc()
 	}
+	if errors.Is(err, provisioner.ErrCloneNotDispatched) {
+		// Keep the row (and therefore the ID) until the local lease and
+		// the exact claim have been returned. No Proxmox mutation is safe.
+		if allocator := prep.ps.settings.IPAM; allocator != nil {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(prep.ctx), 10*time.Second)
+			defer cancel()
+			if releaseErr := allocator.Release(releaseCtx, prep.vmid); releaseErr != nil {
+				m.log.Warn("ipam: release before dispatch failed", "vmid", prep.vmid, "err", releaseErr)
+			}
+		}
+		if prep.claim.res != nil {
+			prep.claim.res.CancelBeforeDispatch()
+		}
+		if delErr := m.store.Delete(prep.vmid); delErr != nil {
+			m.log.Error("clone: discard undispatched row failed", "vmid", prep.vmid, "err", delErr)
+		}
+		m.log.Warn("clone: failed before dispatch", "vmid", prep.vmid, "err", err)
+		return
+	}
 	// Clone errors include ID collisions and timeouts after dispatch.
 	// Neither proves ownership. Keep the row out of circulation. Bound
 	// hard-limit reservations stay charged until the outcome is verified.
-	prep.releaseCapacity()
+	prep.claim.release()
 	if _, updErr := m.store.Update(prep.vmid, func(v *store.VM) {
 		v.State = store.StatePoison
 		v.StateSince = time.Now()
@@ -2461,13 +2509,22 @@ func (m *manager) runBootInline(ctx context.Context, pv *provisioner.VM, row *st
 	if m.metrics != nil {
 		m.metrics.BootDuration.WithLabelValues(m.cfg.ScaleSetName, row.Profile, row.Node).Observe(time.Since(bootStart).Seconds())
 	}
-	if _, err := m.store.Update(row.VMID, func(v *store.VM) {
-		v.State = store.StateHot
-		v.StateSince = time.Now()
-	}); err != nil {
+	// A late agent response must not reverse a concurrent drain or
+	// make a replacement guest available under an old VMID.
+	ok, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateBooting}, store.StateHot, func(v *store.VM) bool {
+		return sameBoot(v, row)
+	}, nil)
+	if err != nil {
 		m.log.Warn("boot: set hot state failed", "vmid", row.VMID, "err", err)
 	}
-	m.SignalRefill()
+	if ok {
+		m.SignalRefill()
+	}
+}
+
+func sameBoot(v, row *store.VM) bool {
+	return !v.ClonePending && v.Instance == row.Instance && v.Name == row.Name && v.Node == row.Node &&
+		v.BootAttempts == row.BootAttempts
 }
 
 // markPoisonOrDestroy increments boot_attempts; if past the threshold,
@@ -2478,11 +2535,27 @@ func (m *manager) runBootInline(ctx context.Context, pv *provisioner.VM, row *st
 // rows whose profile no longer exists in config fall back to the
 // fleet-wide cfg value.
 func (m *manager) markPoisonOrDestroy(row *store.VM) {
-	updated, err := m.store.Update(row.VMID, func(v *store.VM) {
+	threshold := m.cfg.BootMaxAttempts
+	if ps := m.profileOf(row.Profile); ps != nil {
+		threshold = ps.settings.BootMaxAttempts
+	}
+	next := store.StateDestroying
+	if row.BootAttempts+1 >= threshold {
+		next = store.StatePoison
+	}
+	// A late failure must be just as harmless as a late success. Capture
+	// the teardown target in the transaction, never by looking up an ID again.
+	var updated *store.VM
+	ok, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateBooting}, next, func(v *store.VM) bool {
+		return sameBoot(v, row)
+	}, func(v *store.VM) {
 		v.BootAttempts++
+		updated = v.Clone()
 	})
 	if err != nil {
-		m.log.Warn("poison: inc attempts failed", "vmid", row.VMID, "profile", row.Profile, "err", err)
+		m.log.Warn("poison: record failure", "vmid", row.VMID, "profile", row.Profile, "err", err)
+	}
+	if !ok || err != nil {
 		return
 	}
 	// Feed the canary controller's failure counter — only fires
@@ -2508,17 +2581,7 @@ func (m *manager) markPoisonOrDestroy(row *store.VM) {
 			}
 		}
 	}
-	threshold := m.cfg.BootMaxAttempts
-	if ps := m.profileOf(row.Profile); ps != nil {
-		threshold = ps.settings.BootMaxAttempts
-	}
-	if updated.BootAttempts >= threshold {
-		if _, updErr := m.store.Update(row.VMID, func(v *store.VM) {
-			v.State = store.StatePoison
-			v.StateSince = time.Now()
-		}); updErr != nil {
-			m.log.Warn("poison: mark poison failed", "vmid", row.VMID, "profile", row.Profile, "err", updErr)
-		}
+	if next == store.StatePoison {
 		// Page-worthy: a VM has exhausted its boot-retry budget and is
 		// quarantined until an operator triages the underlying failure
 		// (template image regression, networking misconfig, etc.).
@@ -2526,13 +2589,7 @@ func (m *manager) markPoisonOrDestroy(row *store.VM) {
 			"vmid", row.VMID, "profile", row.Profile, "attempts", updated.BootAttempts)
 		return
 	}
-	if _, updErr := m.store.Update(row.VMID, func(v *store.VM) {
-		v.State = store.StateDestroying
-		v.StateSince = time.Now()
-	}); updErr != nil {
-		m.log.Warn("poison: mark destroying failed", "vmid", row.VMID, "profile", row.Profile, "err", updErr)
-	}
-	m.destroyAsync(updated.VMID, updated.Node, updated.Profile)
+	m.enqueueDestroy(provisioner.VM{VMID: updated.VMID, Node: updated.Node, Name: updated.Name, Instance: updated.Instance}, updated.Profile)
 }
 
 // destroyAsync enqueues a destruction. A single dispatcher goroutine

@@ -201,10 +201,16 @@ func Run(ctx context.Context, opts Options) error {
 			entry := cfg.Scalesets[i]
 			state := scStates[entry.Name]
 			g.Go(func() error {
+				// The map is private to this supervisor and leader term.
+				// Only a previously running, identified instance is eligible.
+				workerDeps := deps
+				if cfg.Pool.Capacity.RunnerMemoryLimitMB > 0 && cfg.GitHub.RunningOfflineGrace.D() > 0 {
+					workerDeps.previousRunning = make(map[int]pool.RowSnapshot)
+				}
 				return superviseScaleset(ctxg, entry, state, log,
 					scalesetRetryInitialBackoff, scalesetRetryMaxBackoff,
 					func(ctx context.Context, entry config.ScaleSetEntry, state *scalesetState) error {
-						return runOneScaleset(ctx, deps, entry, state)
+						return runOneScaleset(ctx, workerDeps, entry, state)
 					})
 			})
 		}
@@ -677,9 +683,10 @@ type scalesetState struct {
 // inline closure so runOneScaleset can be invoked from tests
 // without rebuilding the closure capture set.
 type runOneScalesetDeps struct {
-	cfg  *config.Config
-	auth githubauth.Auth
-	sel  nodeselector.Selector
+	previousRunning map[int]pool.RowSnapshot
+	cfg             *config.Config
+	auth            githubauth.Auth
+	sel             nodeselector.Selector
 	// capacity is the shared node-capacity accountant, or nil when
 	// resource-aware admission is disabled. Shared rather than
 	// per-scaleset so sibling scale sets cannot each admit a clone
@@ -704,6 +711,7 @@ type runOneScalesetDeps struct {
 //nolint:funlen // deliberate top-down wiring; splitting further hides the lifecycle
 func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry config.ScaleSetEntry, state *scalesetState) error {
 	cfg, auth, sel, metrics, health, log := deps.cfg, deps.auth, deps.sel, deps.metrics, deps.health, deps.log
+	defer health.ClearScalesetState(entry.Name)
 	scope := githubauth.Scope{Org: entry.Scope.Org, Repo: entry.Scope.Repo}
 	ssSysInfo := deps.sysInfo // copy; ScaleSetID stamped per-scaleset below
 	ghClient, err := auth.NewScaleSetClient(leaderCtx, scope, ssSysInfo)
@@ -754,6 +762,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		ScaleSetName:         entry.Name,
 		VMNamePrefix:         state.vmPrefix,
 		RequireKnownGuests:   cfg.Pool.Capacity.RunnerMemoryLimitMB > 0,
+		PreviousRunning:      deps.previousRunning,
 		VMIDRange:            entryVMIDRange(entry, cfg.Proxmox.VMIDRange),
 		LinkedClones:         cfg.Proxmox.Clone.LinkedOrDefault(),
 		TemplateNode:         state.prov.TemplateNode(),
@@ -872,7 +881,21 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		health.MarkScalesetListenerConnected(entry.Name)
 		return runSwallowCancel(func() error { return lst.Run(ctxg, sc) })
 	})
-	return g.Wait()
+	err = g.Wait()
+	if deps.previousRunning != nil && leaderCtx.Err() == nil {
+		clear(deps.previousRunning)
+		rows, listErr := mgr.ListRows(leaderCtx)
+		if listErr != nil {
+			log.Warn("supervisor: cannot preserve running identities", "err", listErr)
+		} else {
+			for _, row := range rows {
+				if row.State == "running" && row.Instance != "" && row.RunnerID > 0 {
+					deps.previousRunning[row.VMID] = row
+				}
+			}
+		}
+	}
+	return err
 }
 
 // runSwallowCancel runs fn and treats context.Canceled as a clean exit

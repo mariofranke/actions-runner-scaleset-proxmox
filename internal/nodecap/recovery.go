@@ -3,6 +3,7 @@ package nodecap
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/provisioner"
 )
@@ -125,10 +126,25 @@ func (a *Accountant) recheckMissing(ctx context.Context, fresh *snapshot) {
 		}
 	}
 	a.mu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	// One budget for all optional probes in this shared fetch. Allow
+	// the Proxmox client's four 5xx backoffs (7.5s in total). A timeout
+	// leaves all unconfirmed claims charged until a later inventory.
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	for _, q := range missing {
+		if probeCtx.Err() != nil {
+			return
+		}
 		path := fmt.Sprintf("/nodes/%s/qemu/%d/config", q.node, q.vmid)
 		var cfg struct{ Name string }
-		if !provisioner.VMConfigMissing(a.cli.Get(ctx, path, &cfg), q.node, q.vmid) {
+		err := a.cli.Get(probeCtx, path, &cfg)
+		if probeCtx.Err() != nil {
+			return
+		}
+		if !provisioner.VMConfigMissing(err, q.node, q.vmid) {
 			continue
 		}
 		a.mu.Lock()
