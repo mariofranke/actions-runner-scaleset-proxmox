@@ -173,14 +173,16 @@ type Metrics struct {
 	// nothing and are excluded. Available is already net of the host
 	// reserve.
 	//
-	// These three deliberately carry NO `scaleset` label: the
+	// These gauges deliberately carry NO `scaleset` label: the
 	// accountant behind them is fleet-wide (a node's allocation is a
 	// property of the node, not of a scale set), so a per-scaleset
 	// copy would report the same number N times under different
 	// labels and invite double-counting in dashboards.
-	NodeMemoryTotalBytes     *prometheus.GaugeVec
-	NodeMemoryCommittedBytes *prometheus.GaugeVec
-	NodeMemoryAvailableBytes *prometheus.GaugeVec
+	NodeMemoryTotalBytes       *prometheus.GaugeVec
+	NodeMemoryCommittedBytes   *prometheus.GaugeVec
+	NodeMemoryAvailableBytes   *prometheus.GaugeVec
+	RunnerMemoryCommittedBytes *prometheus.GaugeVec
+	RunnerMemoryLimitBytes     *prometheus.GaugeVec
 }
 
 // ProxmoxOpUnknown is the fallback for off-list values of the
@@ -433,9 +435,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Namespace: ns, Name: "node_memory_committed_bytes",
 			Help: "Memory ALLOCATED on a Proxmox node — not memory used. Sums the configured maxmem of every running guest (foreign ones included) plus this orchestrator's own guests whatever their power state, plus outstanding clone reservations. Powered-off foreign guests hold no memory and are excluded. Fleet-wide: no scaleset label.",
 		}, []string{"node"}),
+		RunnerMemoryCommittedBytes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: ns, Name: "runner_memory_committed_bytes",
+			Help: "Configured runner memory plus outstanding clone reservations on this node.",
+		}, []string{"node"}),
+		RunnerMemoryLimitBytes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: ns, Name: "runner_memory_limit_bytes",
+			Help: "Configured shared memory ceiling for this process's runners on this node.",
+		}, []string{"node"}),
 		NodeMemoryAvailableBytes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: ns, Name: "node_memory_available_bytes",
-			Help: "Memory a Proxmox node can still admit, net of the host reserve and outstanding reservations. Fleet-wide: no scaleset label.",
+			Help: "Memory a Proxmox node can still admit, net of the host reserve, reservations and any runner ceiling. Fleet-wide: no scaleset label.",
 		}, []string{"node"}),
 	}
 	reg.MustRegister(
@@ -451,6 +461,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.Recycles, m.RecycleFailures, m.CloneSuppressed,
 		m.CloneDeferredCapacity, m.CapacityEvictions,
 		m.NodeMemoryTotalBytes, m.NodeMemoryCommittedBytes, m.NodeMemoryAvailableBytes,
+		m.RunnerMemoryCommittedBytes, m.RunnerMemoryLimitBytes,
 		m.Leader,
 	)
 	return m

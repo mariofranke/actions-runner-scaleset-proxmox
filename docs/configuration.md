@@ -62,6 +62,11 @@ startup error rather than a runtime surprise. Notable rules:
 - A scale set's declared `labels` must be collectively covered by some
   profile — otherwise jobs matching those labels could never be routed.
 - `nodes.affinity` rules naming an undeclared profile or node are rejected.
+- A repository may have several size-specific scale sets. Each must have
+  one profile and a single label equal to its scale set name on both the
+  profile and the scale set. Use names like `build-small` and `build-large`.
+  Overlapping runner prefixes such as `build` and `build-large` are unsafe
+  during GitHub cleanup and rejected. Organization scopes remain unique.
 - With more than one scale set declared, every entry must carry its own
   `vmid_range` and the ranges must be pairwise disjoint.
 - Mixing the singular `scaleset:` form with the plural `scalesets:` form is

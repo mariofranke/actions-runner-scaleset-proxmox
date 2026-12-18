@@ -378,6 +378,10 @@ func (m *manager) publishCapacityGauges(ctx context.Context) {
 		m.metrics.NodeMemoryTotalBytes.WithLabelValues(node).Set(float64(st.TotalBytes))
 		m.metrics.NodeMemoryCommittedBytes.WithLabelValues(node).Set(float64(st.CommittedBytes))
 		m.metrics.NodeMemoryAvailableBytes.WithLabelValues(node).Set(float64(st.AvailableBytes))
+		if st.RunnerLimitBytes > 0 {
+			m.metrics.RunnerMemoryCommittedBytes.WithLabelValues(node).Set(float64(st.RunnerCommittedBytes))
+			m.metrics.RunnerMemoryLimitBytes.WithLabelValues(node).Set(float64(st.RunnerLimitBytes))
+		}
 	}
 }
 

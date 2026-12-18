@@ -289,6 +289,9 @@ const Unlimited = math.MaxInt32
 // Kept as a narrow interface so manager tests can drive admission
 // decisions directly instead of standing up a Proxmox client.
 type CapacityAdmitter interface {
+	// ConfirmDestroyed releases any budget held through destruction.
+	ConfirmDestroyed(vmid int)
+
 	// Fits reports which candidate nodes have room for shape. Advisory:
 	// it narrows the node selector's choices, while Reserve is the
 	// atomic gate.

@@ -375,8 +375,8 @@ type ScaleSetEntry struct {
 
 	// Scope is the GitHub registration target for this scale
 	// set. Exactly one of Scope.Org or Scope.Repo must be set;
-	// uniqueness across the Scalesets list is enforced in
-	// Validate so two entries can't fight over the same scope.
+	// validateScalesets checks for overlapping runner identities
+	// when several sizes are registered against one repository.
 	Scope GitHubScope `yaml:"scope" validate:"required"`
 
 	// Profiles is the per-scaleset runner-profile catalog. May
@@ -680,6 +680,10 @@ type CapacityConfig struct {
 	// Defaults: 2048 MiB and 0.0.
 	ReserveMemoryMB       int     `yaml:"reserve_memory_mb" validate:"gte=0"`
 	ReserveMemoryFraction float64 `yaml:"reserve_memory_fraction" validate:"gte=0,lte=0.9"`
+
+	// RunnerMemoryLimitMB is a per-node ceiling in MiB for this process's
+	// runner guests and in-flight clones together. Zero disables it.
+	RunnerMemoryLimitMB int `yaml:"runner_memory_limit_mb" validate:"gte=0,lte=2147483647"`
 
 	// CPUOvercommitRatio gates vCPU admission at
 	// (physical cores x ratio). 0 (the default) disables CPU gating
@@ -1645,6 +1649,14 @@ func (c *Config) resolvePool() error {
 	if c.Pool.Capacity.Enabled && c.Pool.Capacity.RefreshInterval.D() <= 0 {
 		return errors.New("pool.capacity.refresh_interval must be positive")
 	}
+	if cc := c.Pool.Capacity; cc.RunnerMemoryLimitMB > 0 {
+		if !cc.Enabled {
+			return errors.New("pool.capacity.runner_memory_limit_mb requires pool.capacity.enabled")
+		}
+		if cc.EvictIdleForDemand {
+			return errors.New("pool.capacity.runner_memory_limit_mb cannot credit pending evictions; disable evict_idle_for_demand")
+		}
+	}
 	// GitHub reconciler grace knobs must be strictly positive. Like the
 	// pool durations above, ApplyDefaults substituted defaults for unset
 	// fields, so a failure here means an explicit non-positive value in
@@ -1872,23 +1884,31 @@ func (c *Config) validateTLSAndProxies() error {
 	return nil
 }
 
-// validateScalesets enforces the multi-scaleset invariants
-// (issue #1): at least one scaleset is declared, no two
-// entries share a Name or Scope, and each entry's
-// hot+warm <= max_concurrent_runners.
-//
-// NOTE: at runtime the orchestrator currently supports only one
-// active scaleset. Configurations with len(Scalesets) > 1 parse
-// and validate cleanly (so operators can stage the YAML form
-// for a future release) but are rejected at runtime by
-// app.Run with a clear migration message. The runtime fan-out
-// across N scalesets is tracked as a follow-up to issue #1.
+// disjointRepoRunners permits several sizes on one repository only when
+// each scale set has exactly one self-named routing label and profile.
+// GitHub reconciliation uses a "gh-runner-<name>-" prefix, so a sibling
+// named "linux-x64" must never be considered a runner owned by "linux".
+func disjointRepoRunners(a, b ScaleSetEntry) bool {
+	for _, entry := range []ScaleSetEntry{a, b} {
+		if len(entry.Labels) != 1 || !strings.EqualFold(entry.Labels[0], entry.Name) || len(entry.Profiles) != 1 {
+			return false
+		}
+		labels := entry.Profiles[0].Labels
+		if len(labels) != 1 || !strings.EqualFold(labels[0], entry.Name) {
+			return false
+		}
+	}
+	x, y := strings.ToLower(a.Name)+"-", strings.ToLower(b.Name)+"-"
+	return !strings.HasPrefix(x, y) && !strings.HasPrefix(y, x)
+}
+
+// validateScalesets checks identities, routing, VMID ranges and static caps.
 func (c *Config) validateScalesets() error {
 	if len(c.Scalesets) == 0 {
 		return errors.New("scalesets: at least one scale set must be declared (or use the legacy singular `scaleset:` form)")
 	}
 	seenName := make(map[string]int, len(c.Scalesets))
-	seenScope := make(map[string]int, len(c.Scalesets))
+	seenScope := make(map[string][]int, len(c.Scalesets))
 	seenOwnerTag := make(map[string]int, len(c.Scalesets))
 	for i, s := range c.Scalesets {
 		if prev, dup := seenName[s.Name]; dup {
@@ -1923,12 +1943,15 @@ func (c *Config) validateScalesets() error {
 		case !hasOrg && !hasRepo:
 			return fmt.Errorf("scalesets[%d] %q.scope: exactly one of org or repo must be set (both are empty)", i, s.Name)
 		}
-		scopeKey := "org:" + s.Scope.Org + "|repo:" + s.Scope.Repo
-		if prev, dup := seenScope[scopeKey]; dup {
-			return fmt.Errorf("scalesets: %q and %q share the same scope (org=%q repo=%q) — two scale sets cannot register against the same GitHub target",
-				c.Scalesets[prev].Name, s.Name, s.Scope.Org, s.Scope.Repo)
+		scopeKey := strings.ToLower("org:" + s.Scope.Org + "|repo:" + s.Scope.Repo)
+		for _, prev := range seenScope[scopeKey] {
+			other := c.Scalesets[prev]
+			if hasOrg || !disjointRepoRunners(other, s) {
+				return fmt.Errorf("scalesets: %q and %q share the same scope (org=%q repo=%q); only repositories with disjoint runner prefixes and one self-named label per single-profile scale set can be shared",
+					other.Name, s.Name, s.Scope.Org, s.Scope.Repo)
+			}
 		}
-		seenScope[scopeKey] = i
+		seenScope[scopeKey] = append(seenScope[scopeKey], i)
 
 		// max_concurrent_runners is mandatory unless capacity admission
 		// is on, where omitting it means "let memory decide". This used

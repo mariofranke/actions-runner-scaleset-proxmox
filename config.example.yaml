@@ -103,6 +103,8 @@ scaleset:
 # supervisor: a panic or returned error in one scale set is
 # recovered and logged but does NOT poison its siblings.
 #
+# To register multiple sizes in one repository, use disjoint name
+# prefixes, one profile and one routing label equal to the scale set name.
 # With N > 1 scalesets, each entry MUST declare its own
 # `vmid_range` and the ranges must be pairwise disjoint. Each
 # scaleset's pool manager runs an independent VMID allocator,
@@ -269,6 +271,9 @@ pool:
   #   # live outside the guests' configured memory. Defaults to
   #   # 2048 MiB / 0.0.
   #   reserve_memory_mb: 4096
+  #   # Optional per-node cap for all scale sets of ONE process, in MiB.
+  #   # Set to 0 to disable. Requires evict_idle_for_demand: false.
+  #   runner_memory_limit_mb: 45056
   #   reserve_memory_fraction: 0.1
   #   # Memory is gated hard because it cannot be overcommitted safely.
   #   # CPU is time-shared, so it is only gated when you ask: the cap is

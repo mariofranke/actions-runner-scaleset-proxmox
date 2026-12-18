@@ -64,6 +64,10 @@ type NodeState struct {
 	CommittedBytes uint64 // guest allocations + outstanding reservations
 	AvailableBytes uint64
 
+	// Runner bytes are populated when a separate runner budget is active.
+	RunnerCommittedBytes uint64
+	RunnerLimitBytes     uint64
+
 	// CPUGated reports whether cpu_overcommit_ratio is configured. When
 	// false, CPU is never a reason to refuse a clone and the three
 	// fields below are informational only.
@@ -79,18 +83,17 @@ type NodeState struct {
 }
 
 // Reservation is a claim on a node's capacity held across a clone
-// dispatch. The caller Binds it to the VMID once one has been allocated
-// and Releases it if the clone fails before the VM exists. A reservation
-// that reaches a live VM is never released explicitly — it retires
-// itself once the accountant observes the VM at its full configured
-// size (see the ledger notes on Accountant).
+// dispatch. The caller binds the claim to a VMID or releases it on
+// allocation failure. With a hard budget, a bound claim is held until
+// ConfirmDestroyed. Otherwise it retires on observation or expiry.
 type Reservation interface {
 	// Bind associates the reservation with the VMID that was minted for
 	// it. Until this is called the reservation counts in full, because
 	// no guest row can possibly account for it yet.
 	Bind(vmid int)
 
-	// Release drops the reservation. Idempotent — callers wire it into
+	// Release drops an unbound claim, or any claim without a hard
+	// budget. Idempotent — callers wire it into
 	// a sync.OnceFunc and a defer, so the failure paths and the panic
 	// guard can all call it.
 	Release()
@@ -111,12 +114,16 @@ type Options struct {
 	ReserveBytes    uint64
 	ReserveFraction float64
 
+	// RunnerMemoryLimitBytes caps all managed guests and claims per node,
+	// in addition to physical headroom. Zero keeps upstream behavior.
+	RunnerMemoryLimitBytes uint64
+
 	// CPUOvercommit gates vCPU admission at (physical cores * ratio).
 	// Zero disables CPU gating entirely: CPU is time-shared and
 	// overcommittable, memory is not, so the default is permissive.
 	CPUOvercommit float64
 
-	// ReservationTTL bounds how long a single reservation may survive
+	// Without a hard budget, ReservationTTL bounds how long a claim may survive
 	// without retiring. It is a leak guard for a clone that hangs or
 	// dies past the pool's panic recovery, not a normal expiry path.
 	ReservationTTL time.Duration
@@ -151,12 +158,8 @@ type VMIDRange struct {
 // reports that we don't recognise — is treated as holding memory.
 const guestStopped = "stopped"
 
-// ErrNoSnapshot is returned when the accountant has never successfully
-// read /cluster/resources. Admission fails closed in that window: with
-// no idea what is allocated we cannot promise not to overcommit. It is a
-// cold-start-only condition (once a snapshot lands, a later fetch error
-// falls back to the stale one), and cloning is impossible anyway while
-// the Proxmox API is unreachable.
+// ErrNoSnapshot means that no resource snapshot is usable. A hard
+// budget refuses the stale fallback after a failed refresh.
 var ErrNoSnapshot = errors.New("nodecap: no cluster resource snapshot available")
 
 // defaults applied to zero-valued Options.
@@ -194,10 +197,11 @@ const (
 //     once the VMID appears" rule would undercount — qmclone copies the
 //     TEMPLATE's memory and the provisioner raises it in a later Config
 //     call, so for a few seconds the guest row understates the VM;
-//   - bound and fully applied: counts zero, and is deleted on the next
-//     refresh.
+//   - bound and fully applied: counts zero. By default the claim
+//     retires on refresh. A hard budget keeps it until confirmed
+//     destruction, including through temporary gaps in guest listings.
 //
-// Retirement is by OBSERVATION, not on clone success. Because
+// Without a hard budget retirement is by observation. Because
 // /cluster/resources lags (pvestatd broadcasts on its own cadence),
 // releasing a successful clone's reservation eagerly would open a window
 // where the VM is absent from both the snapshot and the ledger. Deleting
@@ -255,6 +259,7 @@ type nodeTotals struct {
 	// accumulated during fetch so evaluating the ledger is O(reservations)
 	// rather than O(guests) per node.
 	guestMem  uint64
+	runnerMem uint64 // subset of guestMem belonging to this orchestrator
 	guestVCPU int
 }
 
@@ -286,11 +291,29 @@ func (r *reservation) Bind(vmid int) {
 func (r *reservation) Release() {
 	r.acct.mu.Lock()
 	defer r.acct.mu.Unlock()
-	if r.released {
+	// A failed clone may still exist. Only confirmed destruction can
+	// release a bound claim while a hard runner budget is active.
+	if r.released || (r.vmid != 0 && r.acct.opts.RunnerMemoryLimitBytes > 0) {
 		return
 	}
 	r.released = true
 	delete(r.acct.res, r.id)
+}
+
+// ConfirmDestroyed releases the claim after Proxmox confirms a VM is gone.
+// A still-cached guest may delay reuse until the next resource refresh.
+func (a *Accountant) ConfirmDestroyed(vmid int) {
+	if a.opts.RunnerMemoryLimitBytes == 0 || vmid <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, r := range a.res {
+		if r.vmid == vmid {
+			r.released = true
+			delete(a.res, id)
+		}
+	}
 }
 
 // New constructs an Accountant over the given Proxmox client.
@@ -381,6 +404,10 @@ func (a *Accountant) ReserveFreeing(ctx context.Context, node string, shape Shap
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.sweepLocked(snap)
+	// A planned eviction has not freed the memory yet.
+	if a.opts.RunnerMemoryLimitBytes > 0 && len(freeing) > 0 {
+		return nil, false, nil
+	}
 	if !a.fitsLocked(snap, node, shape, freeing) {
 		return nil, false, nil
 	}
@@ -480,6 +507,13 @@ func (a *Accountant) stateLocked(snap *snapshot, node string) NodeState {
 	if usable := saturatingSub(totals.memBytes, reserve); usable > committed {
 		st.AvailableBytes = usable - committed
 	}
+	if limit := a.opts.RunnerMemoryLimitBytes; limit > 0 {
+		// The same delta fills in unobserved or partially configured
+		// runner VMs. Foreign guests consume only physical headroom.
+		st.RunnerLimitBytes = limit
+		st.RunnerCommittedBytes = addClamped(totals.runnerMem, delta)
+		st.AvailableBytes = min(st.AvailableBytes, saturatingSub(limit, st.RunnerCommittedBytes))
+	}
 	if st.CPUGated {
 		st.LimitVCPU = a.vcpuLimit(totals.vcpus)
 		if st.LimitVCPU > committedVCPU {
@@ -572,6 +606,12 @@ func (a *Accountant) reserveFor(total uint64) uint64 {
 // and keeping the reservation would double-count it. Expiry is the leak
 // guard for clones that never got that far.
 func (a *Accountant) sweepLocked(snap *snapshot) {
+	// Under a hard budget delayed VMID allocation and incomplete guest
+	// listings must never make a live slot spendable. Release handles
+	// failed allocation. ConfirmDestroyed handles bound claims.
+	if a.opts.RunnerMemoryLimitBytes > 0 {
+		return
+	}
 	now := time.Now()
 	for id, r := range a.res {
 		if now.After(r.expires) {
@@ -604,7 +644,8 @@ func (a *Accountant) sweepLocked(snap *snapshot) {
 // resources returns the current snapshot, fetching on cache miss.
 // Mirrors nodeselector.leastLoaded.scores: singleflight so a burst of
 // concurrent dispatches makes one API call, and a stale fallback so a
-// transient Proxmox error doesn't stall admission fleet-wide.
+// transient Proxmox error doesn't stall admission fleet-wide unless
+// a hard runner budget is configured.
 func (a *Accountant) resources(ctx context.Context) (*snapshot, error) {
 	if item := a.cache.Get(snapshotCacheKey); item != nil {
 		return item.Value(), nil
@@ -630,7 +671,7 @@ func (a *Accountant) resources(ctx context.Context) (*snapshot, error) {
 		a.mu.Lock()
 		prev := a.lastFresh
 		a.mu.Unlock()
-		if prev != nil {
+		if prev != nil && a.opts.RunnerMemoryLimitBytes == 0 {
 			a.log.Debug("nodecap: resource fetch failed; using last known-good snapshot",
 				"age", time.Since(prev.takenAt), "err", err)
 			return prev, nil
@@ -693,12 +734,16 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 			snap.guestVCPU[vmid] = vcpu
 			sum := guestSums[r.Node]
 			sum.guestMem += r.MaxMem
+			if a.opts.RunnerMemoryLimitBytes > 0 && a.owns(r.Tags, vmid) {
+				sum.runnerMem += r.MaxMem
+			}
 			sum.guestVCPU += vcpu
 			guestSums[r.Node] = sum
 		}
 	}
 	for node, totals := range snap.nodes {
 		totals.guestMem = guestSums[node].guestMem
+		totals.runnerMem = guestSums[node].runnerMem
 		totals.guestVCPU = guestSums[node].guestVCPU
 		snap.nodes[node] = totals
 	}

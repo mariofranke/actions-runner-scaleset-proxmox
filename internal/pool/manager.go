@@ -2321,8 +2321,8 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 	rowInserted()
 	// Bind the capacity reservation to the VMID it minted. From here the
 	// accountant can net the reservation against the guest row Proxmox
-	// will publish — and retire it once that row reports the VM at its
-	// full configured memory (qmclone copies the TEMPLATE's memory; the
+	// will publish. Without a hard runner budget it retires once the row
+	// reports full configured memory (qmclone copies the TEMPLATE's memory; the
 	// provisioner raises it in a later Config call, so the guest row
 	// understates the VM for a few seconds).
 	claim.bind(vmid)
@@ -2439,9 +2439,8 @@ func (m *manager) handleCloneFailure(prep *clonePrep, err error, op string) {
 	if m.metrics != nil && op == "clone" {
 		m.metrics.VMsTotal.WithLabelValues(m.cfg.ScaleSetName, prep.profileName, "clone-failed").Inc()
 	}
-	// No VM survives this path — the row is about to be destroyed — so
-	// the capacity claim must go back to the pool rather than wait out
-	// its TTL.
+	// Ordinary claims release immediately. A hard budget holds a bound
+	// claim through failed cleanup attempts until ConfirmDestroyed.
 	prep.releaseCapacity()
 	if _, updErr := m.store.Update(prep.vmid, func(v *store.VM) {
 		v.State = store.StateDestroying
@@ -2692,6 +2691,9 @@ func (m *manager) destroyOrSyncFallback(vmid int, node, profile string) {
 		m.log.Warn("clone-fail destroy: synchronous fallback failed; vm may leak", "vmid", vmid, "err", err)
 		return
 	}
+	if m.cfg.Capacity != nil {
+		m.cfg.Capacity.ConfirmDestroyed(vmid)
+	}
 	if err := m.store.Delete(vmid); err != nil {
 		m.log.Warn("clone-fail destroy: row delete failed after sync destroy", "vmid", vmid, "err", err)
 	}
@@ -2728,6 +2730,9 @@ func (m *manager) destroy(ctx context.Context, vmid int, node string) {
 		m.metrics.RecordProxmoxError(m.cfg.ScaleSetName, "destroy", node)
 		m.log.Warn("destroy: provisioner failed", "vmid", vmid, "err", err)
 		return
+	}
+	if m.cfg.Capacity != nil {
+		m.cfg.Capacity.ConfirmDestroyed(vmid)
 	}
 	// Delete the row and capture its runner_id in the same write txn.
 	// A separate Get-then-Delete would race with concurrent

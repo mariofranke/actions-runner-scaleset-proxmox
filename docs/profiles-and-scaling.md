@@ -129,6 +129,28 @@ Three things about that sum are load-bearing:
 The data comes from a single cached `GET /cluster/resources` call, refreshed
 every `refresh_interval` (default `15s`).
 
+### Optional shared runner memory ceiling
+
+Set `pool.capacity.runner_memory_limit_mb: 45056` to limit this process's
+managed guests and in-flight clones to 44 GiB per node. Leave it at zero
+for the original behavior. This requires `enabled: true` and
+`evict_idle_for_demand: false`. All participating scale sets must use the
+same process. Independent processes cannot see each other's pending claims.
+
+Admission uses the smaller of physical headroom and the remaining runner
+budget. A foreign guest only consumes physical headroom. A reservation
+counts in full until the VM appears, then contributes just the difference
+between requested and observed memory. Confirmed VM deletion releases the
+claim. Cached rows can delay capacity reuse until the next refresh. Failed
+refreshes defer new work. A lost cleanup confirmation can hold capacity
+until reconciliation succeeds. Inspect the VM before manual recovery.
+
+The ledger is in memory. After a restart the orchestrator depends on
+Proxmox reporting all guests and their configured memory. Drain before a
+planned restart and check for outstanding clones before resuming after a
+crash. This control covers admissions by one active process, with no
+cross-process locking, preemption or guaranteed scheduling order.
+
 ### Deferral is backpressure, not failure
 
 A clone that does not fit is **deferred**: no VM is created, no row is
@@ -140,9 +162,11 @@ The job simply waits in GitHub's queue until capacity frees up. Watch it with:
 | `scaleset_clone_deferred_capacity_total` | Clones turned away for lack of room, by profile, node and hot/warm. Sustained non-zero means the fleet wants more RAM than the nodes have |
 | `scaleset_node_memory_total_bytes` | Physical memory of each node |
 | `scaleset_node_memory_committed_bytes` | Memory allocated on each node (foreign guests included) plus outstanding clone reservations |
-| `scaleset_node_memory_available_bytes` | What each node can still admit, net of the host reserve |
+| `scaleset_node_memory_available_bytes` | What each node can still admit after the host reserve and optional runner ceiling |
+| `scaleset_runner_memory_committed_bytes` | Runner allocation and pending claims when the ceiling is enabled |
+| `scaleset_runner_memory_limit_bytes` | Configured runner ceiling per node when enabled |
 
-The three node gauges carry no `scaleset` label — the ledger behind them is
+The node gauges carry no `scaleset` label — the ledger behind them is
 fleet-wide, and a per-scale-set copy would report the same number several times.
 
 ### CPU
