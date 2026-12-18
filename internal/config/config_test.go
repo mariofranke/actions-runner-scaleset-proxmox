@@ -76,6 +76,14 @@ func setEnv(t *testing.T, kv map[string]string) {
 	}
 }
 
+func TestParseCloneResourcePool(t *testing.T) {
+	raw := strings.Replace(validPATYAML, "{ linked: true }", "{resource_pool: ci-job-pool}", 1)
+	cfg, err := config.Parse([]byte(raw))
+	require.NoError(t, err)
+	require.Equal(t, "ci-job-pool", cfg.Proxmox.Clone.ResourcePool)
+	require.True(t, cfg.Proxmox.Clone.LinkedOrDefault())
+}
+
 func TestParse_ValidPAT(t *testing.T) {
 	cfg, err := config.Parse([]byte(validPATYAML))
 	require.NoError(t, err)

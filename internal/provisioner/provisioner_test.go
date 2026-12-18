@@ -1216,7 +1216,8 @@ func TestBuildLibCloneOptions_LinkedClone(t *testing.T) {
 		Linked:  true,
 		Node:    "pve1",
 		Storage: "fast-storage",
-	}, "pve1")
+	}, "pve1", "ci-job-pool")
+	require.Equal(t, "ci-job-pool", got.Pool)
 	require.Equal(t, 10042, got.NewID)
 	require.Equal(t, "gh-runner-10042", got.Name)
 	require.Equal(t, proxmox.IntOrBool(false), got.Full)
@@ -1235,7 +1236,8 @@ func TestBuildLibCloneOptions_FullCloneCrossNode(t *testing.T) {
 		Linked:  false,
 		Node:    "pve2",
 		Storage: "fast-storage",
-	}, "pve1")
+	}, "pve1", "ci-job-pool")
+	require.Equal(t, "ci-job-pool", got.Pool)
 	require.Equal(t, proxmox.IntOrBool(true), got.Full)
 	require.Equal(t, "pve2", got.Target)
 	require.Equal(t, "fast-storage", got.Storage)
@@ -1246,7 +1248,8 @@ func TestBuildLibCloneOptions_FullCloneCrossNode(t *testing.T) {
 // the lib defaults to the template node (the right behavior).
 func TestBuildLibCloneOptions_FullCloneSameNodeOmitsTarget(t *testing.T) {
 	t.Parallel()
-	got := buildLibCloneOptions(CloneOptions{NewVMID: 1, Name: "x", Linked: false, Node: "pve1"}, "pve1")
+	got := buildLibCloneOptions(CloneOptions{NewVMID: 1, Name: "x", Linked: false, Node: "pve1"}, "pve1", "")
+	require.Empty(t, got.Pool)
 	require.Empty(t, got.Target, "same-node full clones must omit Target")
 }
 

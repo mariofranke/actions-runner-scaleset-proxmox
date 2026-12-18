@@ -462,6 +462,9 @@ type ProxmoxNetwork struct {
 
 // CloneConfig configures clone behaviour.
 type CloneConfig struct {
+	// ResourcePool optionally assigns new VMs to a PVE pool during cloning.
+	ResourcePool string `yaml:"resource_pool,omitempty"`
+
 	// Linked controls linked-clone vs full-clone behaviour. Linked is
 	// much faster but pins clones to the template's storage. *bool so
 	// "unset" (apply default) is distinguishable from "explicitly false".

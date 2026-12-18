@@ -7,6 +7,16 @@ shape of the file and the rules that aren't obvious from reading it.
 The orchestrator loads `config.yaml` from the path given by `--config`
 (default `config.yaml`).
 
+## Proxmox resource pool
+
+Use `proxmox.clone.resource_pool` to assign each linked or full clone to an
+existing Proxmox VE resource pool in the clone request. For example, set
+`clone: {linked: true, resource_pool: ci-job-pool}` under `proxmox`.
+This allows the API token to receive VM allocation and management privileges
+on `/pool/ci-job-pool`. Keep the template outside that pool and grant it
+separate audit and clone access. Node, bridge and storage privileges still
+apply. Omitting the option leaves the pool field out of the API request.
+
 ## Top-level blocks
 
 | Block | Purpose | Detail |
