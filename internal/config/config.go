@@ -256,6 +256,10 @@ type GitHubConfig struct {
 	// destroys it (catches missed JobCompleted callbacks).
 	RunningIdleGrace Duration `yaml:"running_idle_grace"`
 
+	// RunningOfflineGrace protects in-flight jobs across consecutive
+	// missing or offline observations. Zero keeps upstream behavior.
+	RunningOfflineGrace Duration `yaml:"running_offline_grace"`
+
 	// AssignedOfflineGrace is the same as AssignedGrace but for the
 	// runner-went-offline subcase; shorter because offline is a
 	// stronger failure signal.
@@ -1667,6 +1671,9 @@ func (c *Config) resolvePool() error {
 	}
 	if c.GitHub.AssignedGrace.D() <= 0 {
 		return errors.New("github.assigned_grace must be positive")
+	}
+	if c.GitHub.RunningOfflineGrace.D() < 0 {
+		return errors.New("github.running_offline_grace must not be negative")
 	}
 	if c.GitHub.RunningIdleGrace.D() <= 0 {
 		return errors.New("github.running_idle_grace must be positive")

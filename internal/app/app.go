@@ -842,6 +842,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		PollInterval:         cfg.GitHub.PollInterval.D(),
 		AssignedGrace:        cfg.GitHub.AssignedGrace.D(),
 		RunningIdleGrace:     cfg.GitHub.RunningIdleGrace.D(),
+		RunningOfflineGrace:  cfg.GitHub.RunningOfflineGrace.D(),
 		AssignedOfflineGrace: cfg.GitHub.AssignedOfflineGrace.D(),
 		OrphanGrace:          cfg.Pool.OrphanGrace.D(),
 		RunnerNamePrefix:     state.vmPrefix,

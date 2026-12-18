@@ -69,6 +69,15 @@ force-destroys:
 - `running` rows whose runner went idle past `running_idle_grace`,
 - runners that registered and then went offline past `assigned_offline_grace`.
 
+Optionally set `github.running_offline_grace: 5m`. For a running job,
+the time window begins at the first missing or offline observation and
+requires at least two complete polls. Healthy observations, incomplete
+lists and a change of job reset the window. The default of zero preserves
+the original rules. Normal job completion still releases the VM promptly.
+This adapts the consecutive-observation guard from
+[Translatent's change 252a90e](https://github.com/Translatent/actions-runner-scaleset-proxmox/commit/252a90e600016450c9143b1da23047a6fef6cdd0)
+with a single opt-in duration and an identity per running job.
+
 It also sweeps Proxmox for VMs carrying the orchestrator's owner tags but with
 no matching local row — with `orphan_grace` so the sweep doesn't race the boot
 pipeline — and removes orphan GitHub runner registrations whose VM is gone.

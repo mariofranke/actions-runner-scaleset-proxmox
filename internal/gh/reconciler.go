@@ -58,6 +58,10 @@ type Config struct {
 	// destruction. Catches missed JobCompleted callbacks.
 	RunningIdleGrace time.Duration
 
+	// RunningOfflineGrace is measured from the first failed observation
+	// of a running job. It applies to both missing and offline runners.
+	RunningOfflineGrace time.Duration
+
 	// AssignedOfflineGrace is the minimum time for an `assigned` row
 	// whose runner is observed offline before destruction. Shorter than
 	// AssignedGrace because an offline runner is a stronger signal of
@@ -92,6 +96,9 @@ func (c Config) Validate() error {
 	}
 	if c.AssignedGrace <= 0 {
 		return errors.New("gh: assigned_grace must be > 0")
+	}
+	if c.RunningOfflineGrace < 0 {
+		return errors.New("gh: running_offline_grace must not be negative")
 	}
 	if c.RunningIdleGrace <= 0 {
 		return errors.New("gh: running_idle_grace must be > 0")
@@ -136,7 +143,17 @@ type Reconciler struct {
 	// reappears in the store rows snapshot.
 	orphanProxmoxFirstSeen map[int]time.Time
 
+	// Only the previous complete poll contributes to the next one.
+	// The key prevents VMID reuse from inheriting another job's grace.
+	runningGaps map[runningJob]time.Time
+
 	now func() time.Time // injected for tests
+}
+
+type runningJob struct {
+	vmid            int
+	runnerID, jobID int64
+	since           time.Time
 }
 
 // New builds a Reconciler. The github.Client must already be authenticated
@@ -235,6 +252,7 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 	runners, truncated, err := r.listOurRunners(ctx)
 	if err != nil {
 		span.RecordError(err)
+		r.runningGaps = nil
 		span.SetStatus(codes.Error, "list runners failed")
 		return fmt.Errorf("list runners: %w", err)
 	}
@@ -242,6 +260,7 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 	rows, err := r.pool.ListRows(ctx)
 	if err != nil {
 		span.RecordError(err)
+		r.runningGaps = nil
 		span.SetStatus(codes.Error, "list rows failed")
 		return fmt.Errorf("list rows: %w", err)
 	}
@@ -250,7 +269,7 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 		attribute.Int("db.rows", len(rows)),
 	)
 
-	r.applyMatrix(ctx, rows, runners)
+	r.applyMatrix(ctx, rows, runners, truncated)
 	r.cleanupOrphanRunners(ctx, rows, runners, truncated)
 
 	if r.prov != nil {
@@ -553,8 +572,15 @@ var stateTransitionTable = map[transitionKey]transitionAction{
 // applyMatrix walks each row, looks up its (dbState, ghLabel) cell in
 // [stateTransitionTable], and fires the cell's action. The transition
 // table is the documentation for the reconciler's behaviour.
-func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, runners map[string]pool.RunnerInfo) {
+func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, runners map[string]pool.RunnerInfo, truncated bool) {
 	now := r.now()
+	// Adapted from Translatent/actions-runner-scaleset-proxmox@252a90e.
+	// A failed or partial listing cannot establish a continuous outage.
+	previous := r.runningGaps
+	r.runningGaps = nil
+	if r.cfg.RunningOfflineGrace > 0 && !truncated {
+		r.runningGaps = make(map[runningJob]time.Time)
+	}
 	for _, row := range rows {
 		gr, present := runners[row.Name]
 		ghLabel := ghStateLabel(gr, present)
@@ -564,7 +590,20 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 		if !ok || action.op == opNoop {
 			continue
 		}
-		if action.grace != nil && age < action.grace(r.cfg) {
+		if grace := r.cfg.RunningOfflineGrace; grace > 0 && row.State == "running" && (ghLabel == "offline" || ghLabel == "missing") {
+			if truncated {
+				continue
+			}
+			job := runningJob{vmid: row.VMID, runnerID: row.RunnerID, jobID: row.JobID, since: row.StateSince}
+			first, seen := previous[job]
+			if !seen {
+				first = now
+			}
+			r.runningGaps[job] = first
+			if !seen || now.Sub(first) < grace {
+				continue
+			}
+		} else if action.grace != nil && age < action.grace(r.cfg) {
 			continue
 		}
 		switch action.op { //nolint:exhaustive // opNoop is short-circuited above

@@ -77,6 +77,9 @@ github:
   # listener occasionally drops or delivers with empty fields).
   poll_interval: 15s                # how often to query GitHub
   assigned_grace: 5m                # destroy assigned VMs whose runner never picked up work
+  # Require consecutive complete polls across this interval before
+  # reclaiming a running VM whose runner is missing or offline.
+  # running_offline_grace: 5m       # default 0s keeps upstream behavior
   running_idle_grace: 30s           # destroy running VMs whose runner went idle (missed JobCompleted)
   assigned_offline_grace: 2m        # destroy assigned VMs whose runner registered then went offline
 
