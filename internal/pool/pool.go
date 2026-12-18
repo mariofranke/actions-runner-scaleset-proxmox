@@ -92,10 +92,11 @@ func (s Stats) LiveWarm() int { return s.Warm }
 // VM is the pool's external view of a managed VM. It is intentionally
 // thin; the full state row lives in the ent store.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	Instance string
+	VMID     int
+	Node     string
+	Name     string
+	Profile  string
 }
 
 // RowSnapshot is the reconciler's view of a single VM row. It excludes
@@ -115,6 +116,32 @@ type RowSnapshot struct {
 	RecycleCount int
 	StateSince   time.Time
 	CreatedAt    time.Time
+}
+
+// Retryable identifies guests that can survive a listener retry within the
+// same supervisor. No claim may come from an incomplete clone or cleanup.
+func (r RowSnapshot) Retryable() bool {
+	if r.Instance == "" || r.Name == "" || r.Node == "" || r.VMID <= 0 {
+		return false
+	}
+	switch r.State {
+	case "booting", "hot":
+		return r.RunnerID == 0
+	case "assigned":
+		return r.RunnerID >= 0
+	case "running":
+		return r.RunnerID > 0
+	default:
+		return false
+	}
+}
+
+// RunnerEvent identifies a registration. GitHub never sees the Proxmox
+// instance UUID. BindRunner links these identities before JIT injection.
+type RunnerEvent struct {
+	VMID     int
+	Name     string
+	RunnerID int64
 }
 
 // RunnerInfo is the subset of GitHub's per-runner state that the
@@ -170,31 +197,17 @@ type Manager interface {
 	// is enforced per-profile when profile is non-empty.
 	AcquireForProfile(ctx context.Context, jobID int64, profile string, maxBusy int) (*VM, error)
 
-	// MarkRunning transitions a VM from Assigned to Running. Called from
-	// the scaleset listener's HandleJobStarted callback.
+	// Internal transitions. GitHub deliveries use the identity-aware methods below.
 	MarkRunning(ctx context.Context, vmid int, runnerID int64) error
-
-	// SetRunnerID stamps the GitHub runner ID on the row without
-	// changing its state. Called by the scaler immediately after
-	// GenerateJitRunnerConfig returns so a sub-15s job that completes
-	// before the gh.Reconciler observes the runner still has a
-	// runner_id available for OnRunnerOrphaned to deregister.
-	// Idempotent — a no-op if the row is missing or already has the
-	// same id.
-	SetRunnerID(ctx context.Context, vmid int, runnerID int64) error
-
-	// StampJobMetadata records per-job metadata (org, repo,
-	// priority class) on the row without changing state. Called
-	// by the scaler on JobStarted before MarkRunning so the
-	// quotas + priority machinery (and admin /metrics) can scope
-	// by org/repo/class. Empty fields are left unchanged so
-	// repeated calls are safe. Idempotent; a missing row is a
-	// no-op.
-	StampJobMetadata(ctx context.Context, vmid int, meta JobMetadata) error
-
-	// MarkCompleted transitions a VM out of Running, queues it for
-	// destruction, and signals a refill. Called from HandleJobCompleted.
 	MarkCompleted(ctx context.Context, vmid int) error
+
+	// BindRunner associates the JIT registration with the acquired clone.
+	BindRunner(ctx context.Context, vm *VM, runnerID int64) error
+	// JobStarted stamps metadata and reports whether the event was accepted.
+	JobStarted(ctx context.Context, event RunnerEvent, meta JobMetadata) (bool, error)
+	JobCompleted(ctx context.Context, event RunnerEvent) error
+	// ReleaseAssignment handles local provisioning failures, not GitHub events.
+	ReleaseAssignment(ctx context.Context, vm *VM) error
 
 	// PromoteToRunning is the reconciler-side equivalent of MarkRunning:
 	// when GitHub reports a runner as busy but our DB still shows the row

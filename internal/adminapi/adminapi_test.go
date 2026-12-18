@@ -1301,3 +1301,20 @@ func TestHandlePreemptVM_DuplicateRequestIsIdempotentAtHandler(t *testing.T) {
 	require.Len(t, fp.preempted, 5,
 		"handler must dispatch every duplicate preempt (issue #289)")
 }
+
+func (f *fakePool) BindRunner(ctx context.Context, vm *pool.VM, id int64) error {
+	if id > 0 {
+		_ = f.SetRunnerID(ctx, vm.VMID, id)
+	}
+	return nil
+}
+func (f *fakePool) JobStarted(ctx context.Context, event pool.RunnerEvent, meta pool.JobMetadata) (bool, error) {
+	_ = f.StampJobMetadata(ctx, event.VMID, meta)
+	return true, f.MarkRunning(ctx, event.VMID, event.RunnerID)
+}
+func (f *fakePool) JobCompleted(ctx context.Context, event pool.RunnerEvent) error {
+	return f.MarkCompleted(ctx, event.VMID)
+}
+func (f *fakePool) ReleaseAssignment(ctx context.Context, vm *pool.VM) error {
+	return f.MarkCompleted(ctx, vm.VMID)
+}

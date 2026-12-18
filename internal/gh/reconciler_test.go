@@ -1082,3 +1082,20 @@ func TestReconcile_RecyclingRowsLeftAlone(t *testing.T) {
 	require.Empty(t, mgr.promoteCalls, "recycling rows must never be promoted")
 	require.Empty(t, mgr.destroyCalls, "recycling rows must never be force-destroyed")
 }
+
+func (f *fakeManager) BindRunner(ctx context.Context, vm *pool.VM, id int64) error {
+	if id > 0 {
+		_ = f.SetRunnerID(ctx, vm.VMID, id)
+	}
+	return nil
+}
+func (f *fakeManager) JobStarted(ctx context.Context, event pool.RunnerEvent, meta pool.JobMetadata) (bool, error) {
+	_ = f.StampJobMetadata(ctx, event.VMID, meta)
+	return true, f.MarkRunning(ctx, event.VMID, event.RunnerID)
+}
+func (f *fakeManager) JobCompleted(ctx context.Context, event pool.RunnerEvent) error {
+	return f.MarkCompleted(ctx, event.VMID)
+}
+func (f *fakeManager) ReleaseAssignment(ctx context.Context, vm *pool.VM) error {
+	return f.MarkCompleted(ctx, vm.VMID)
+}

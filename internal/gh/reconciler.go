@@ -65,6 +65,9 @@ type Config struct {
 	// In the shared-budget pilot, untracked guests require manual review.
 	// An incomplete store is never sufficient authority to remove them.
 	ReportOnlyOrphans bool
+	// A name can reappear after VMID reuse. Only JIT binding supplies
+	// the registration ID for an acquired guest in the shared pool.
+	RequireBoundRunner bool
 
 	// AssignedOfflineGrace is the minimum time for an `assigned` row
 	// whose runner is observed offline before destruction. Shorter than
@@ -602,10 +605,11 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 		if truncated && action.op == opDestroy {
 			continue
 		}
-		if r.cfg.RunningOfflineGrace > 0 && present {
+		if (r.cfg.RequireBoundRunner || r.cfg.RunningOfflineGrace > 0) && present {
 			// A busy runner can transiently be reported as offline.
 			// A name match alone must never overwrite a known runner ID.
-			if (gr.Busy && action.op == opDestroy) || (row.RunnerID != 0 && gr.ID != row.RunnerID) {
+			if (r.cfg.RequireBoundRunner && row.RunnerID <= 0) ||
+				(gr.Busy && action.op == opDestroy) || (row.RunnerID != 0 && gr.ID != row.RunnerID) {
 				continue
 			}
 		}

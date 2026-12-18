@@ -149,24 +149,16 @@ func (s *Scaler) HandleJobStarted(ctx context.Context, info *scaleset.JobStarted
 		s.log.Warn("job_started: cannot derive vmid from runner name", "runner_name", info.RunnerName)
 		return nil
 	}
-	// Stamp the row with per-job metadata + record priority class
-	// + observe quotas BEFORE transitioning to Running. The metric
-	// emissions are cheap; the StampJobMetadata write happens in
-	// the same goroutine as MarkRunning so the row is fully
-	// described before any other consumer (admin /state, GH
-	// reconciler ListRows) can observe it.
 	org, repo, class := s.classifyJob(info)
-	if err := s.pool.StampJobMetadata(ctx, vmid, pool.JobMetadata{
-		Org: org, Repo: repo, PriorityClass: class.Name,
-	}); err != nil {
-		// Non-fatal: stamping is observability scaffolding. Log
-		// and move on so the actual state transition still
-		// happens.
-		s.log.Warn("job_started: stamp metadata failed", "vmid", vmid, "err", err)
+	accepted, err := s.pool.JobStarted(ctx,
+		pool.RunnerEvent{VMID: vmid, Name: info.RunnerName, RunnerID: int64(info.RunnerID)},
+		pool.JobMetadata{Org: org, Repo: repo, PriorityClass: class.Name})
+	if err != nil || !accepted {
+		return err
 	}
 	s.recordPriority(class)
 	s.recordQuota(ctx, org, repo)
-	return s.pool.MarkRunning(ctx, vmid, int64(info.RunnerID))
+	return nil
 }
 
 // classifyJob projects the JobStarted message into the dimensions
@@ -355,7 +347,7 @@ func (s *Scaler) HandleJobCompleted(ctx context.Context, info *scaleset.JobCompl
 		s.log.Warn("job_completed: cannot derive vmid from runner name", "runner_name", info.RunnerName)
 		return nil
 	}
-	return s.pool.MarkCompleted(ctx, vmid)
+	return s.pool.JobCompleted(ctx, pool.RunnerEvent{VMID: vmid, Name: info.RunnerName, RunnerID: int64(info.RunnerID)})
 }
 
 // maxConcurrentProvisions caps how many per-runner JIT generation +
@@ -455,7 +447,7 @@ func (s *Scaler) provisionAcquired(ctx context.Context, vms []*pool.VM) int {
 	for _, vmObj := range vms {
 		vmObj := vmObj
 		if err := sem.Acquire(ctx, 1); err != nil {
-			if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+			if mcErr := s.pool.ReleaseAssignment(ctx, vmObj); mcErr != nil {
 				s.log.Warn("mark completed failed during cancel", "vmid", vmObj.VMID, "err", mcErr)
 			}
 			continue
@@ -494,7 +486,7 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		if s.metrics != nil {
 			s.metrics.GitHubErrors.WithLabelValues(s.cfg.ScaleSetName, "generate_jit").Inc()
 		}
-		if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+		if mcErr := s.pool.ReleaseAssignment(ctx, vmObj); mcErr != nil {
 			s.log.Warn("mark completed failed after jit generation error", "vmid", vmObj.VMID, "err", mcErr)
 		}
 		return false
@@ -504,29 +496,13 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 	if jitCfg.Runner != nil {
 		runnerID = int64(jitCfg.Runner.ID)
 	}
-	// Stamp the runner_id on the row before injection. This closes the
-	// race where a sub-15s job completes and is destroyed before the
-	// gh.Reconciler observes the runner — without an id on the row,
-	// OnRunnerOrphaned has nothing to deregister and the GitHub-side
-	// registration leaks.
-	if runnerID > 0 {
-		if err := s.pool.SetRunnerID(ctx, vmObj.VMID, runnerID); err != nil {
-			// Non-fatal: the gh.Reconciler will set it on its next pass —
-			// for jobs longer than one reconcile interval. Sub-15s jobs
-			// that complete before the next tick will be destroyed before
-			// the reconciler ever observes their runner_id, and
-			// OnRunnerOrphaned will have nothing to deregister. The
-			// GitHub-side registration then leaks until the orphan-runner
-			// sweep (cleanupOrphanRunners) reaps it on a subsequent tick.
-			// We accept this — SetRunnerID failures here are typically a
-			// row-was-destroyed-mid-flight signal, in which case the VM
-			// is already on its way out and the leak is bounded.
-			s.log.Warn("set runner id failed", "vmid", vmObj.VMID, "runner_id", runnerID, "err", err)
-		}
+	if err := s.pool.BindRunner(ctx, vmObj, runnerID); err != nil {
+		s.log.Error("refusing unbound JIT injection", "vmid", vmObj.VMID, "err", err)
+		return false
 	}
 
 	if err := s.injectWithRetry(ctx, &provisioner.VM{
-		VMID: vmObj.VMID, Node: vmObj.Node, Name: vmObj.Name,
+		VMID: vmObj.VMID, Node: vmObj.Node, Name: vmObj.Name, Instance: vmObj.Instance,
 	}, jitCfg.EncodedJITConfig); err != nil {
 		s.log.Error("jit injection failed (after retries); releasing vm", "vmid", vmObj.VMID, "err", err)
 		// Helper enforces the closed enum on `op` so a future caller
@@ -535,7 +511,7 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		// Also deregister the runner we just minted; otherwise the
 		// next clone of this VMID will hit a 409.
 		s.cleanupStaleRunnerByName(vmObj.Name) //nolint:contextcheck // deliberately detached; see function comment
-		if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+		if mcErr := s.pool.ReleaseAssignment(ctx, vmObj); mcErr != nil {
 			s.log.Warn("mark completed failed after jit injection error", "vmid", vmObj.VMID, "err", mcErr)
 		}
 		return false

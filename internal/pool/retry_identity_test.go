@@ -13,7 +13,7 @@ import (
 )
 
 func TestRetryRequiresExactPreviousIdentity(t *testing.T) {
-	for _, tc := range []string{"exact", "new-instance", "wrong-node", "wrong-name", "different-id", "unassigned", "no-runner-id", "no-list", "failed-list", "unknown-record", "cold"} {
+	for _, tc := range []string{"exact", "new-instance", "wrong-node", "wrong-name", "different-id", "invalid-assignment", "no-runner-id", "no-list", "failed-list", "unknown-record", "cold"} {
 		t.Run(tc, func(t *testing.T) {
 			guest := &provisioner.VM{VMID: 10001, Node: "pve1", Name: "gh-runner-test-10001", Instance: "e3fd0373-90ac-4417-9d49-9d4025a574b1"}
 			prev := RowSnapshot{Instance: guest.Instance, Node: guest.Node, VMID: guest.VMID, Name: guest.Name, State: "running", RunnerID: 71, StateSince: time.Now().Add(-2 * time.Hour)}
@@ -27,8 +27,9 @@ func TestRetryRequiresExactPreviousIdentity(t *testing.T) {
 				prev.Name = "another-10001"
 			case "different-id":
 				prev.VMID++
-			case "unassigned":
+			case "invalid-assignment":
 				prev.State = "assigned"
+				prev.RunnerID = -1
 			case "no-runner-id":
 				prev.RunnerID = 0
 			case "no-list":

@@ -202,7 +202,7 @@ func Run(ctx context.Context, opts Options) error {
 			state := scStates[entry.Name]
 			g.Go(func() error {
 				// The map is private to this supervisor and leader term.
-				// Only a previously running, identified instance is eligible.
+				// Remember exact powered guests, including the pre-JIT window.
 				workerDeps := deps
 				if cfg.Pool.Capacity.RunnerMemoryLimitMB > 0 && cfg.GitHub.RunningOfflineGrace.D() > 0 {
 					workerDeps.previousRunning = make(map[int]pool.RowSnapshot)
@@ -858,6 +858,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		RunningIdleGrace:     cfg.GitHub.RunningIdleGrace.D(),
 		RunningOfflineGrace:  cfg.GitHub.RunningOfflineGrace.D(),
 		ReportOnlyOrphans:    cfg.Pool.Capacity.RunnerMemoryLimitMB > 0,
+		RequireBoundRunner:   cfg.Pool.Capacity.RunnerMemoryLimitMB > 0,
 		AssignedOfflineGrace: cfg.GitHub.AssignedOfflineGrace.D(),
 		OrphanGrace:          cfg.Pool.OrphanGrace.D(),
 		RunnerNamePrefix:     state.vmPrefix,
@@ -886,10 +887,10 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		clear(deps.previousRunning)
 		rows, listErr := mgr.ListRows(leaderCtx)
 		if listErr != nil {
-			log.Warn("supervisor: cannot preserve running identities", "err", listErr)
+			log.Warn("supervisor: cannot preserve guest identities", "err", listErr)
 		} else {
 			for _, row := range rows {
-				if row.State == "running" && row.Instance != "" && row.RunnerID > 0 {
+				if row.Retryable() {
 					deps.previousRunning[row.VMID] = row
 				}
 			}

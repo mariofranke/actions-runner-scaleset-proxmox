@@ -737,7 +737,7 @@ func (m *manager) Acquire(ctx context.Context, jobID int64, maxBusy int) (*VM, e
 		attribute.String("vm.node", row.Node),
 	)
 	m.SignalRefill()
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Instance: row.Instance, Profile: row.Profile}, nil
 }
 
 // AcquireForProfile is the profile-aware variant of Acquire. An
@@ -783,7 +783,7 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 		attribute.String("vm.node", row.Node),
 	)
 	m.signalProfileRefill(resolved)
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Instance: row.Instance, Profile: resolved}, nil
 }
 
 // SetRunnerID stamps RunnerID on the row without changing state. Used by
@@ -1027,12 +1027,24 @@ func (m *manager) ListRows(_ context.Context) ([]RowSnapshot, error) {
 // no-op return (the existing rollback/destroy goroutine handles
 // cleanup).
 func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
+	return m.complete(vmid, nil)
+}
+
+func (m *manager) complete(vmid int, guard func(*store.VM) bool) error {
 	target, err := m.store.Get(vmid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil // already gone
 		}
 		return fmt.Errorf("mark completed: lookup: %w", err)
+	}
+	if guard != nil && !guard(target) {
+		return nil
+	}
+	// A replacement may have the same VMID, name and state. Commit against
+	// the exact generation observed above, including the registration ID.
+	unchanged := func(v *store.VM) bool {
+		return guard == nil || (!v.ClonePending && snapshotRow(v) == snapshotRow(target) && guard(v))
 	}
 	switch target.State {
 	case store.StateAssigned, store.StateRunning:
@@ -1058,9 +1070,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 		// CAS Assigned/Running → Recycling inside one txn so a
 		// concurrent ForceDestroy can't revert us; the rollback worker
 		// owns the row from here.
-		ok, err := m.store.UpdateStateIn(vmid,
+		ok, err := m.store.UpdateStateInIf(vmid,
 			[]store.State{store.StateAssigned, store.StateRunning},
-			store.StateRecycling,
+			store.StateRecycling, unchanged,
 			func(v *store.VM) { v.StateSince = time.Now() },
 		)
 		if err != nil {
@@ -1074,9 +1086,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 	}
 	// CAS Assigned/Running → Draining inside one txn so a concurrent
 	// ForceDestroy can't revert us.
-	ok, err := m.store.UpdateStateIn(vmid,
+	ok, err := m.store.UpdateStateInIf(vmid,
 		[]store.State{store.StateAssigned, store.StateRunning},
-		store.StateDraining,
+		store.StateDraining, unchanged,
 		func(v *store.VM) { v.StateSince = time.Now() },
 	)
 	if err != nil {
@@ -1086,10 +1098,7 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 		// Lost the race to another writer — treat as already handled.
 		return nil
 	}
-	// destroyAsync (not a raw `go m.destroy(...)`): the latter would
-	// bypass destroySem, and a burst of completions could fire many
-	// parallel Destroy calls against Proxmox.
-	m.destroyAsync(target.VMID, target.Node, target.Profile)
+	m.enqueueDestroy(provisioner.VM{VMID: target.VMID, Node: target.Node, Name: target.Name, Instance: target.Instance}, target.Profile)
 	m.SignalRefill()
 	return nil
 }
@@ -1303,17 +1312,21 @@ func (m *manager) classifyAdoption(ctx context.Context, pv *provisioner.VM, runn
 	gr, present := runners[pv.Name]
 	if m.cfg.RequireKnownGuests {
 		if power == "running" {
-			if !present || gr.ID == 0 {
-				// The last worker saw this exact VM running. A missing
-				// registration on retry may mean either a lost completion
-				// or a job still in flight. Restart the full running grace.
-				prev, known := m.cfg.PreviousRunning[pv.VMID]
-				if !present && m.cfg.RunnerLister != nil && known && prev.State == "running" &&
-					prev.RunnerID > 0 && prev.VMID == pv.VMID && prev.Instance != "" && prev.Instance == pv.Instance &&
-					prev.Name == pv.Name && prev.Node == pv.Node {
-					m.log.Warn("adopt: preserving previously running guest during registration gap", "vmid", pv.VMID)
-					return store.StateRunning, store.PoolKindHot, prev.RunnerID, nil
+			prev, known := m.cfg.PreviousRunning[pv.VMID]
+			if known && (!prev.Retryable() || prev.VMID != pv.VMID || prev.Instance != pv.Instance ||
+				prev.Name != pv.Name || prev.Node != pv.Node || (present && prev.RunnerID != gr.ID)) {
+				return "", "", 0, errors.New("guest identity changed across supervisor retry")
+			}
+			if !present && known && m.cfg.RunnerLister != nil {
+				if prev.RunnerID == 0 {
+					// Binding is mandatory before injection. Quarantine this
+					// pre-JIT guest for assigned_grace without offering it again.
+					return store.StateAssigned, store.PoolKindHot, 0, nil
 				}
+				// JIT may already be executing even if JobStarted was lost.
+				return store.StateRunning, store.PoolKindHot, prev.RunnerID, nil
+			}
+			if !present || gr.ID <= 0 {
 				return "", "", 0, errors.New("running VM missing from GitHub inventory")
 			}
 			// A single idle/offline response at startup must not shorten
@@ -1511,13 +1524,16 @@ func (m *manager) powerPollOnce(ctx context.Context) {
 		if state == "" || state == "running" {
 			continue
 		}
-		// Anything else ("stopped", "paused", ...) signals the job is
-		// no longer executing. MarkCompleted is idempotent and refuses
-		// rows already in Draining/Destroying, so a duplicate poll
-		// observation is harmless.
+		var guard func(*store.VM) bool
+		if m.cfg.RequireKnownGuests {
+			if state != "stopped" {
+				continue
+			}
+			guard = func(v *store.VM) bool { return row.Instance != "" && snapshotRow(v) == snapshotRow(row) }
+		}
 		m.log.Info("power-poll: vm not running; marking completed",
 			"vmid", row.VMID, "state", state, "db_state", row.State)
-		if err := m.MarkCompleted(ctx, row.VMID); err != nil {
+		if err := m.complete(row.VMID, guard); err != nil {
 			m.log.Warn("power-poll: mark completed failed", "vmid", row.VMID, "err", err)
 		}
 	}
