@@ -522,7 +522,7 @@ func (p *pmox) validateFirewallSecurityGroup(ctx context.Context) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: %q (create it under Datacenter -> Firewall -> Security Group, or correct proxmox.firewall.security_group)",
+	return fmt.Errorf("%w: %q (create it under Datacenter -> Firewall -> Security Group, or correct proxmox.firewall.security_group or scalesets[].firewall_group)",
 		ErrFirewallGroupNotFound, p.cfg.Firewall.SecurityGroup)
 }
 

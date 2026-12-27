@@ -189,6 +189,9 @@ proxmox:
   # the VM firewall entirely even when rules are attached. No
   # template-side NIC firewall flag is required.
   #
+  # Set firewall_group on individual scalesets[] to replace the default
+  # group for their new clones. Requires enabled: true. Drain existing
+  # runners before changing groups and restart the manager.
   # firewall:
   #   enabled: true               # default false — no behavior change when absent
   #   security_group: gh-runner   # required when enabled
