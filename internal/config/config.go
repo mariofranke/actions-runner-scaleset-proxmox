@@ -362,6 +362,9 @@ type ScaleSetConfig struct {
 // connection, node placement, admin API, observability, and
 // cluster coordination stay shared at the top level.
 type ScaleSetEntry struct {
+	// FirewallGroup overrides the shared security group for new clones.
+	FirewallGroup string `yaml:"firewall_group,omitempty"`
+
 	// Identity fields (mirror ScaleSetConfig). Required on each
 	// entry.
 	Name        string   `yaml:"name" validate:"required"`
@@ -418,6 +421,14 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 		RunnerGroup:          e.RunnerGroup,
 		MaxConcurrentRunners: e.MaxConcurrentRunners,
 	}
+}
+
+// ProxmoxFor returns a copy so a group override cannot leak to another pool.
+func (e ScaleSetEntry) ProxmoxFor(base ProxmoxConfig) ProxmoxConfig {
+	if e.FirewallGroup != "" {
+		base.Firewall.SecurityGroup = e.FirewallGroup
+	}
+	return base
 }
 
 // ProxmoxConfig configures the Proxmox VE connection and VM template/network.
@@ -1921,6 +1932,9 @@ func (c *Config) validateScalesets() error {
 	seenScope := make(map[string][]int, len(c.Scalesets))
 	seenOwnerTag := make(map[string]int, len(c.Scalesets))
 	for i, s := range c.Scalesets {
+		if s.FirewallGroup != "" && !c.Proxmox.Firewall.Enabled {
+			return fmt.Errorf("scalesets[%d].firewall_group requires proxmox.firewall.enabled", i)
+		}
 		if prev, dup := seenName[s.Name]; dup {
 			return fmt.Errorf("scalesets: duplicate name %q at indexes %d and %d", s.Name, prev, i)
 		}

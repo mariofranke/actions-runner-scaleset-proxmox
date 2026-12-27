@@ -256,7 +256,29 @@ func TestParse_RejectsAbsurdPoolSizes(t *testing.T) {
 // used to fail spuriously ("hot+warm > 0"). The per-scaleset check still
 // applies; this must now Parse cleanly.
 func TestParse_MultiScalesetWithGlobalPoolSizes(t *testing.T) {
-	src := `
+	src := multiPoolYAML
+	setEnv(t, map[string]string{"TEST_GH_TOKEN": "x", "TEST_PVE_TOKEN": "y"})
+	cfg, err := config.Parse([]byte(src))
+	require.NoError(t, err, "a valid N>1 config with non-zero global pool sizes must not fail the legacy single-scaleset check")
+	require.Len(t, cfg.Scalesets, 2)
+}
+
+func TestScaleSetFirewallGroup(t *testing.T) {
+	src := strings.Replace(multiPoolYAML, "  - name: a", "  - name: a\n    firewall_group: special", 1)
+	_, err := config.Parse([]byte(src))
+	require.ErrorContains(t, err, "firewall_group requires")
+	src = strings.Replace(src, "proxmox:", "proxmox:\n  firewall: { enabled: true, security_group: default, dhcp: false }", 1)
+	cfg, err := config.Parse([]byte(src))
+	require.NoError(t, err)
+	special := cfg.Scalesets[0].ProxmoxFor(cfg.Proxmox)
+	require.Equal(t, "default", cfg.Proxmox.Firewall.SecurityGroup)
+	require.Equal(t, "special", special.Firewall.SecurityGroup)
+	require.True(t, special.Firewall.Enabled)
+	require.False(t, special.Firewall.DHCPOrDefault())
+	require.Equal(t, "default", cfg.Scalesets[1].ProxmoxFor(cfg.Proxmox).Firewall.SecurityGroup)
+}
+
+const multiPoolYAML = `
 github:
   auth_mode: pat
   pat:
@@ -292,11 +314,6 @@ pool:
   drain_timeout: 15m
   boot_max_attempts: 3
 `
-	setEnv(t, map[string]string{"TEST_GH_TOKEN": "x", "TEST_PVE_TOKEN": "y"})
-	cfg, err := config.Parse([]byte(src))
-	require.NoError(t, err, "a valid N>1 config with non-zero global pool sizes must not fail the legacy single-scaleset check")
-	require.Len(t, cfg.Scalesets, 2)
-}
 
 // TestParse_RejectsCollidingSanitizedOwnerTags pins #354: two distinct,
 // individually-legal scale-set names that sanitize to the same Proxmox
